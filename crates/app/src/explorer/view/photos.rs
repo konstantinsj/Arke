@@ -38,6 +38,7 @@ use super::name_text::NameText;
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
 use crate::media::{ItemPicture, MediaKey, icon_source_px};
+use crate::splitter::{DragEnd, Look as SplitterLook, Splitter};
 use crate::theme;
 
 /// The height of the wall's bands: the list's unit of scrolling, not anything drawn.
@@ -163,6 +164,7 @@ impl Explorer {
         let top = range.start as f32 * band;
         let bottom = range.end as f32 * band;
         let shown = laid.wall.visible(top, bottom);
+        self.photos.reflow.borrow_mut().begin_frame();
         // The bar names the period at the top of the screen; scrolled into another, it is drawn
         // again. The header reader goes on from here.
         let first = laid.wall.first_at(self.photo_scroll_top()).unwrap_or(0);
@@ -190,6 +192,9 @@ impl Explorer {
             crate::redraw::after_this_frame(window);
         }
         if self.photos.moves.borrow_mut().live(Instant::now()) {
+            window.request_animation_frame();
+        }
+        if self.photos.reflow.borrow_mut().live(Instant::now()) {
             window.request_animation_frame();
         }
         let mut out = Vec::with_capacity(range.len().max(1));
@@ -257,7 +262,8 @@ impl Explorer {
             .enumerate()
             .filter_map(|(k, &ix)| {
                 let entry = entries.get(ix)?;
-                let cell = *laid.wall.cells.get(ix)?;
+                let target = *laid.wall.cells.get(ix)?;
+                let cell = self.photos.reflow.borrow().at(&entry.name, target, now);
                 let is_selected = self.selection.contains(&entry.name);
                 let state = TileState {
                     selected: is_selected,
@@ -274,14 +280,24 @@ impl Explorer {
                 let decor = self.decoration(k, entry, &marks);
                 // Sliding from where it was, or fading in, after a few pictures came or went.
                 let ((dx, dy), fade) = moves.at(&entry.name, now);
+                let displayed = super::super::photos::layout::Cell {
+                    x: cell.x + dx,
+                    y: cell.y + dy,
+                    ..cell
+                };
                 let tile = self
                     .photo_tile(ix, entry, &decor, state, icon, rename, cx)
-                    .left(px(cell.x + dx))
-                    .top(px(cell.y - top + dy))
-                    .w(px(cell.w))
-                    .h(px(cell.h))
+                    .left(px(displayed.x))
+                    .top(px(displayed.y - top))
+                    .w(px(displayed.w))
+                    .h(px(displayed.h))
                     .when_some(fade, |d, t| d.opacity(crate::motion::ease_out(t)))
                     .children(flash_at(flash.as_ref(), k).map(|s| copy_flash(s, true)));
+                self.photos.reflow.borrow_mut().note_displayed(
+                    ix,
+                    Arc::clone(&entry.name),
+                    displayed,
+                );
                 let sliding = dx != 0. || dy != 0.;
                 Some((sliding, tile.into_any_element()))
             })
@@ -416,7 +432,22 @@ impl Explorer {
         let ime_anchor =
             (state.focused && self.cursor == Some(ix)).then(|| self.ime_anchor_probe());
         let place = self.photo_drop_place(ix, cx);
+        let is_photo = file_kind(entry) == FileKind::Image;
+        let resizing = self
+            .photos
+            .resize
+            .as_ref()
+            .is_some_and(|drag| drag.name == entry.name.as_ref());
+        let resize_scale = self.photo_size(&entry.name);
+        let resize_handle =
+            (is_photo && (self.photos.hovered == Some(ix) || resizing)).then(|| {
+                self.photo_resize_handle(ix, Arc::clone(&entry.name), resize_scale, cx)
+                    .into_any_element()
+            });
         Self::item_events(ix, place, cx)
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                this.photo_hovered(ix, *hovered, cx);
+            }))
             .debug_selector(move || format!("photo-{ix}"))
             .a11y_item(ix, state.selected, self.cursor == Some(ix), || {
                 self.item_a11y_label(entry)
@@ -437,6 +468,98 @@ impl Explorer {
             .children(check)
             .children(corner)
             .children(ime_anchor)
+            .children(resize_handle)
+    }
+
+    /// The Photos-only corner grip, with the shared splitter's window-wide mouse drag handling.
+    fn photo_resize_handle(
+        &self,
+        ix: usize,
+        name: Arc<str>,
+        scale: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let dragging = self
+            .photos
+            .resize
+            .as_ref()
+            .is_some_and(|drag| drag.name == name.as_ref());
+        let hit = div()
+            .absolute()
+            .right(theme::s_8())
+            .bottom(theme::s_8())
+            .size(theme::s_24())
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(theme::r_4())
+            .bg(theme::overlay())
+            .border_1()
+            .border_color(theme::line())
+            .when(dragging, |hit| {
+                hit.child(
+                    div()
+                        .absolute()
+                        .right_0()
+                        .bottom(theme::s_24())
+                        .px(theme::s_4())
+                        .py(theme::s_2())
+                        .rounded(theme::r_4())
+                        .bg(theme::overlay())
+                        .text_size(theme::fs_11())
+                        .text_color(theme::text())
+                        .child(format!("{scale:.1}x")),
+                )
+            });
+        let line = div()
+            .relative()
+            .size(theme::scaled_px(12.))
+            .child(
+                div()
+                    .absolute()
+                    .right_0()
+                    .bottom_0()
+                    .size(theme::s_2())
+                    .rounded(theme::R_FULL)
+                    .bg(theme::text_subtle()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(theme::s_4())
+                    .right(theme::s_4())
+                    .size(theme::s_2())
+                    .rounded(theme::R_FULL)
+                    .bg(theme::text_subtle()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .right(theme::s_8())
+                    .bottom(theme::s_8())
+                    .size(theme::s_2())
+                    .rounded(theme::R_FULL)
+                    .bg(theme::text_subtle()),
+            );
+        let resize_name = Arc::clone(&name);
+        Splitter::new(
+            format!("photo-{ix}-resize"),
+            gpui::CursorStyle::ResizeUpLeftDownRight,
+        )
+        .look(SplitterLook::Subtle)
+        .stop_click()
+        .dragging(dragging)
+        .on_start(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+            this.photo_resize_started(&resize_name, event.position, cx);
+        }))
+        .on_double_click(cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+            this.reset_photo_size(&name, cx);
+        }))
+        .on_drag(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+            this.photo_resize_moved(event.position, cx);
+        }))
+        .on_end(cx.listener(|this, _: &DragEnd, _, _| this.photo_resize_ended()))
+        .render(hit, line)
     }
 
     /// Where a drop on item `ix` goes: into a folder, or to a program that opens it.

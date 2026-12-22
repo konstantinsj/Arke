@@ -359,6 +359,18 @@ impl Explorer {
             .child(section_label(t!("view.layout")))
             .child(layouts)
             .children(size_block)
+            .children((mode == ViewMode::Photos).then(|| {
+                div().flex().justify_end().child(
+                    crate::components::Button::new(
+                        "vo-reset-photo-sizes",
+                        t!("photos.reset_sizes").into_owned(),
+                    )
+                    .variant(crate::components::ButtonVariant::Subtle)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.reset_photo_sizes(cx);
+                    })),
+                )
+            }))
             .child(div().my(theme::s_4()).h(px(1.)).bg(theme::line()))
             .children(toggles)
     }

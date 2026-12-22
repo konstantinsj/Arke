@@ -382,6 +382,66 @@ pub(crate) fn masonry(aspects: &[f32], frame: &Frame) -> Wall {
     stack(columns, &all, Fill::InTurn, aspects, frame, col_w)
 }
 
+/// Lays out items whose widths may span several columns. Each item takes the highest free place
+/// across the columns it spans; their heights advance together, so no later item can overlap it.
+pub(crate) fn masonry_scaled(aspects: &[f32], scales: &[f32], frame: &Frame) -> Wall {
+    let (cols, col_w) = columns_in(frame);
+    let mut heights = vec![frame.top; cols];
+    let mut columns = vec![Vec::new(); cols];
+    let mut cells = vec![Cell::default(); aspects.len()];
+    let mut column_of = vec![0; aspects.len()];
+
+    for (ix, (&aspect, &scale)) in aspects.iter().zip(scales).enumerate() {
+        let scale = if scale.is_finite() {
+            scale.clamp(0.5, 3.)
+        } else {
+            1.
+        };
+        let span = (scale.ceil() as usize).clamp(1, cols);
+        let usable = (frame.width - 2. * frame.side).max(1.);
+        let width = (col_w * scale).min(usable);
+        let reserved = span as f32 * col_w + (span - 1) as f32 * frame.gap;
+        let height = (width / aspect.max(MIN_ASPECT)).max(1.);
+        let start = (0..=cols - span)
+            .min_by(|&a, &b| {
+                let top_a = heights[a..a + span].iter().copied().fold(0., f32::max);
+                let top_b = heights[b..b + span].iter().copied().fold(0., f32::max);
+                top_a.total_cmp(&top_b).then(a.cmp(&b))
+            })
+            .unwrap_or(0);
+        let y = heights[start..start + span]
+            .iter()
+            .copied()
+            .fold(frame.top, f32::max);
+        let x = frame.side + start as f32 * (col_w + frame.gap) + (reserved - width).max(0.) / 2.;
+        cells[ix] = Cell {
+            x,
+            y,
+            w: width,
+            h: height,
+        };
+        column_of[ix] = start as u32;
+        columns[start].push(ix as u32);
+        for lane in &mut heights[start..start + span] {
+            *lane = y + height + frame.gap;
+        }
+    }
+
+    let tallest = heights.iter().copied().fold(frame.top, f32::max);
+    let height = if aspects.is_empty() {
+        frame.top + frame.bottom
+    } else {
+        tallest - frame.gap + frame.bottom
+    };
+    Wall {
+        col_w,
+        cells,
+        columns,
+        column_of,
+        height,
+    }
+}
+
 impl Wall {
     #[cfg(test)]
     pub(crate) fn cols(&self) -> usize {
@@ -594,6 +654,35 @@ mod tests {
         assert!(wide.col_w >= 160.);
         let empty = masonry(&[], &frame(500., 160.));
         assert_eq!((empty.len(), empty.height), (0, 0.));
+    }
+
+    #[test]
+    fn scaled_pictures_keep_their_shapes_and_reflow_without_overlapping() {
+        let f = frame(412., 100.);
+        let aspects = [1.5, 0.75, 2., 0.5, 1., 1.5, 0.75, 1.];
+        let scales = [2., 1., 1., 1., 0.7, 1., 1., 1.];
+        let wall = masonry_scaled(&aspects, &scales, &f);
+
+        assert!((wall.cells[0].w - 200.).abs() < 0.01);
+        for (cell, aspect) in wall.cells.iter().zip(aspects) {
+            assert!((cell.w / cell.h - aspect).abs() < 0.01, "{cell:?}");
+        }
+        for (i, a) in wall.cells.iter().enumerate() {
+            for b in &wall.cells[i + 1..] {
+                let apart =
+                    a.right() <= b.x || b.right() <= a.x || a.bottom() <= b.y || b.bottom() <= a.y;
+                assert!(apart, "{a:?} and {b:?} overlap");
+            }
+        }
+    }
+
+    #[test]
+    fn scaled_picture_never_exceeds_a_narrow_viewport() {
+        let f = frame(90., 300.);
+        let wall = masonry_scaled(&[1.], &[3.], &f);
+        let cell = wall.cells[0];
+        assert!(cell.x >= f.side);
+        assert!(cell.right() <= f.width - f.side);
     }
 
     #[test]

@@ -148,6 +148,55 @@ fn the_wall_lays_a_folder_out_at_its_pictures_shapes(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("photo-1").is_some(), "a picture is drawn");
 }
 
+/// Dragging a photo's corner changes its natural-size slot, reflows its neighbors, and reset puts
+/// the folder back to the default wall.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn a_photo_corner_resizes_and_reset_restores_the_wall(cx: &mut TestAppContext) {
+    let (view, cx) = open_wall(cx);
+    let before = cells(&view, cx);
+    let tile = cx.debug_bounds("photo-1").expect("first photo tile");
+    let pointer = point(tile.right() - px(12.), tile.bottom() - px(12.));
+    cx.simulate_mouse_move(pointer, None, Modifiers::none());
+    redraw(cx);
+
+    let grip = cx
+        .debug_bounds("photo-1-resize")
+        .expect("the resize grip appears on hover");
+    let start = grip.center();
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    let end = point(start.x + px(56.), start.y + px(56.));
+    cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+    redraw(cx);
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    redraw(cx);
+
+    let resized = cells(&view, cx);
+    assert!(
+        resized[1].w > before[1].w,
+        "{:?} -> {:?}",
+        before[1],
+        resized[1]
+    );
+    assert!(
+        (resized[1].w / resized[1].h - SHAPES[0].0 as f32 / SHAPES[0].1 as f32).abs() < 0.02,
+        "{:?}",
+        resized[1]
+    );
+    for (i, a) in resized.iter().enumerate() {
+        for b in &resized[i + 1..] {
+            let apart =
+                a.right() <= b.x || b.right() <= a.x || a.bottom() <= b.y || b.bottom() <= a.y;
+            assert!(apart, "{a:?} and {b:?} overlap");
+        }
+    }
+
+    view.update(cx, |this, cx| this.reset_photo_sizes(cx));
+    redraw(cx);
+    assert_eq!(cells(&view, cx), before);
+}
+
 /// Up and Down stay in the column, Left and Right go through the folder's order, Home and End to
 /// the ends, Shift extends, a click picks.
 #[gpui::test]

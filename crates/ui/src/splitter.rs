@@ -27,8 +27,8 @@ use std::rc::Rc;
 
 use gpui::{
     App, CursorStyle, DispatchPhase, Div, ElementId, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Rgba, Stateful, Styled, Window,
-    canvas, prelude::FluentBuilder, px,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Rgba, Stateful,
+    StatefulInteractiveElement, Styled, Window, canvas, prelude::FluentBuilder, px,
 };
 
 use crate::theme;
@@ -62,6 +62,7 @@ pub struct Splitter {
     look: Look,
     round: bool,
     dragging: bool,
+    stop_click: bool,
     on_start: Option<Handler<MouseDownEvent>>,
     on_double_click: Option<Handler<MouseDownEvent>>,
     on_drag: Option<Handler<MouseMoveEvent>>,
@@ -78,6 +79,7 @@ impl Splitter {
             look: Look::Accent,
             round: false,
             dragging: false,
+            stop_click: false,
             on_start: None,
             on_double_click: None,
             on_drag: None,
@@ -105,6 +107,13 @@ impl Splitter {
     #[must_use]
     pub const fn dragging(mut self, dragging: bool) -> Self {
         self.dragging = dragging;
+        self
+    }
+
+    /// Stops a click on the hit area from reaching a clickable parent.
+    #[must_use]
+    pub const fn stop_click(mut self) -> Self {
+        self.stop_click = true;
         self
     }
 
@@ -157,6 +166,7 @@ impl Splitter {
             look,
             round,
             dragging,
+            stop_click,
             on_start,
             on_double_click,
             on_drag,
@@ -182,6 +192,7 @@ impl Splitter {
         hit.debug_selector(|| id.to_string())
             .id(id.clone())
             .cursor(cursor)
+        .when(stop_click, |d| d.on_click(|_, _, cx| cx.stop_propagation()))
             // The hover signal the line reads (see `line_color`): no text is drawn in here.
             .text_color(gpui::transparent_black())
             .when(!dragging, |d| d.hover(|s| s.text_color(HOVERED)))

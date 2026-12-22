@@ -286,6 +286,9 @@ impl Explorer {
                     let kind = pending.kind;
                     let stepped = self.commit_navigation(pending, &path, sorted_by);
                     self.folder_view_on_commit(folder_view, cx);
+                    if self.photos_active() {
+                        self.load_photo_sizes(cx);
+                    }
                     cx.emit(ExplorerEvent::Navigated {
                         path: path.clone(),
                         stepped,

@@ -183,7 +183,7 @@ impl Explorer {
             handle.set_offset(gpui::Point::default());
         }
         self.view_mode = mode;
-        self.photos_view_changed(mode);
+        self.photos_view_changed(mode, cx);
         self.rename_view_changed(cx);
         // Grouped by a date, folders go into the date sections only outside column view.
         self.ensure_sorted(cx);

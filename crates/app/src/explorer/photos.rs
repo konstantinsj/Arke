@@ -18,6 +18,7 @@
 pub(crate) mod dates;
 pub(crate) mod layout;
 mod meta;
+mod sizes;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -28,7 +29,7 @@ use std::time::Instant;
 use crate::motion::Slide;
 use arke_core::Entry;
 use arke_core::filetype::{FileKind, can_read_photo_header, file_kind, maybe_transport_stream};
-use gpui::{Bounds, Context, Pixels, ScrollStrategy, SharedString, Window, point, px};
+use gpui::{Bounds, Context, Pixels, Point, ScrollStrategy, SharedString, Window, point, px};
 
 use super::{Explorer, IconSize, Step, ViewMode, ViewPhotos};
 use crate::theme;
@@ -79,6 +80,14 @@ pub(crate) struct PhotoWall {
     thumb_shapes: RefCell<ThumbShapes>,
     /// Counts changes of `thumb_shapes`, so the wall is laid out again.
     thumb_revision: Cell<u64>,
+    /// Per-file custom sizes for the folder currently shown.
+    custom_sizes: CustomSizes,
+    /// The photo being resized, or none when the pointer is at rest.
+    pub(super) resize: Option<PhotoResize>,
+    /// The tile the pointer rests over, so its resize grip can be shown only there.
+    pub(super) hovered: Option<usize>,
+    /// Bounds gliding to their new positions after a custom size change.
+    pub(super) reflow: RefCell<PhotoReflow>,
 }
 
 /// Thumbnails' shapes (width over height) by name, and the folder they are of.
@@ -176,7 +185,106 @@ fn wall_end(list: &[Entry], places: &[Place]) -> usize {
 
 /// What [`Laid`] was laid out with: the width, column and gap (as bits), and the headers'
 /// revision.
-type LayoutKey = (u32, u32, u32, u64);
+type LayoutKey = (u32, u32, u32, u64, u64, u64);
+
+#[derive(Default)]
+struct CustomSizes {
+    folder: Option<std::path::PathBuf>,
+    values: HashMap<String, f32>,
+    loaded: bool,
+    load_id: u64,
+    revision: u64,
+    reflow_revision: u64,
+}
+
+pub(super) struct PhotoResize {
+    folder: std::path::PathBuf,
+    pub(super) name: String,
+    start: Point<Pixels>,
+    scale: f32,
+    column: f32,
+    changed: bool,
+}
+
+#[derive(Default)]
+pub(super) struct PhotoReflow {
+    displayed: HashMap<Arc<str>, (usize, layout::Cell)>,
+    slides: HashMap<Arc<str>, PhotoBoundsSlide>,
+}
+
+#[derive(Clone, Copy)]
+struct PhotoBoundsSlide {
+    from: layout::Cell,
+    to: layout::Cell,
+    started: Instant,
+}
+
+impl PhotoReflow {
+    const DURATION: std::time::Duration = std::time::Duration::from_millis(200);
+
+    fn begin(&mut self, new: &Laid, skip: Option<&str>) {
+        self.slides.clear();
+        if !crate::motion::enabled() {
+            return;
+        }
+        for (name, (ix, from)) in &self.displayed {
+            if skip == Some(name.as_ref()) {
+                continue;
+            }
+            let Some(&to) = new.wall.cells.get(*ix) else {
+                continue;
+            };
+            if (from.x - to.x).abs() < 0.5
+                && (from.y - to.y).abs() < 0.5
+                && (from.w - to.w).abs() < 0.5
+                && (from.h - to.h).abs() < 0.5
+            {
+                continue;
+            }
+            self.slides.insert(
+                Arc::clone(name),
+                PhotoBoundsSlide {
+                    from: *from,
+                    to,
+                    started: Instant::now(),
+                },
+            );
+        }
+    }
+
+    pub(super) fn begin_frame(&mut self) {
+        self.displayed.clear();
+    }
+
+    pub(super) fn at(&self, name: &str, target: layout::Cell, now: Instant) -> layout::Cell {
+        let Some(slide) = self.slides.get(name) else {
+            return target;
+        };
+        let t = (now.saturating_duration_since(slide.started).as_secs_f32()
+            / Self::DURATION.as_secs_f32())
+        .clamp(0., 1.);
+        let t = crate::motion::ease_out(t);
+        let lerp = |from: f32, to: f32| from + (to - from) * t;
+        layout::Cell {
+            x: lerp(slide.from.x, slide.to.x),
+            y: lerp(slide.from.y, slide.to.y),
+            w: lerp(slide.from.w, slide.to.w),
+            h: lerp(slide.from.h, slide.to.h),
+        }
+    }
+
+    pub(super) fn note_displayed(&mut self, ix: usize, name: Arc<str>, cell: layout::Cell) {
+        self.displayed.insert(name, (ix, cell));
+    }
+
+    pub(super) fn live(&mut self, now: Instant) -> bool {
+        self.slides.retain(|name, slide| {
+            self.displayed.contains_key(name)
+                && now.saturating_duration_since(slide.started) < Self::DURATION
+        });
+        !self.slides.is_empty()
+    }
+}
 
 /// The wall as laid out for one list.
 pub(crate) struct Laid {
@@ -244,6 +352,8 @@ impl Explorer {
             frame.column.to_bits(),
             frame.gap.to_bits(),
             self.photos.headers.revision + self.photos.thumb_revision.get(),
+            self.photos.custom_sizes.revision,
+            self.photos.custom_sizes.reflow_revision,
         );
         if let Some(laid) = self
             .photos
@@ -268,7 +378,21 @@ impl Explorer {
                 before.remove(0);
             }
         }
+        let reflow = old
+            .as_ref()
+            .is_some_and(|old| Arc::ptr_eq(&old.list, list) && old.key.5 != key.5);
         let laid = Rc::new(self.lay_out_photos(list, &frame, key, old.as_deref()));
+        {
+            let mut reflow_state = self.photos.reflow.borrow_mut();
+            if reflow {
+                reflow_state.begin(
+                    &laid,
+                    self.photos.resize.as_ref().map(|drag| drag.name.as_str()),
+                );
+            } else {
+                reflow_state.slides.clear();
+            }
+        }
         if let Some(old) = changed {
             self.note_moves(old, &laid);
         }
@@ -329,22 +453,30 @@ impl Explorer {
         key: LayoutKey,
         old: Option<&Laid>,
     ) -> Laid {
-        let before = old
-            .filter(|old| !Arc::ptr_eq(&old.list, list))
-            .and_then(|_| self.wall_before(list, key));
+        let size_changed = old.is_some_and(|old| old.key.4 != key.4);
+        let before = (!size_changed)
+            .then(|| {
+                old.filter(|old| !Arc::ptr_eq(&old.list, list))
+                    .and_then(|_| self.wall_before(list, key))
+            })
+            .flatten();
         // Where each goes first: it notes the renames, whose shapes come from their old names.
-        let in_place = before
-            .as_deref()
-            .or(old)
-            .filter(|old| (old.key.0, old.key.1, old.key.2) == (key.0, key.1, key.2))
-            .and_then(|old| {
-                let places = if before.is_some() || Arc::ptr_eq(&old.list, list) {
-                    (0..list.len()).map(Place::Was).collect()
-                } else {
-                    self.photo_places(old, list)?
-                };
-                Some((old, places))
-            });
+        let in_place = (!size_changed)
+            .then(|| {
+                before
+                    .as_deref()
+                    .or(old)
+                    .filter(|old| (old.key.0, old.key.1, old.key.2) == (key.0, key.1, key.2))
+                    .and_then(|old| {
+                        let places = if before.is_some() || Arc::ptr_eq(&old.list, list) {
+                            (0..list.len()).map(Place::Was).collect()
+                        } else {
+                            self.photo_places(old, list)?
+                        };
+                        Some((old, places))
+                    })
+            })
+            .flatten();
         let mut exact = Vec::with_capacity(list.len());
         let aspects: Vec<f32> = list
             .iter()
@@ -357,23 +489,45 @@ impl Explorer {
         let waiting = list
             .iter()
             .any(|e| can_read_photo_header(e) && self.photos.headers.get(e).is_none());
-        let (wall, settled) = in_place
-            .and_then(|(old, places)| {
-                let settled = self.photos_settled(old, list, &places);
-                if let Some(keep) = settled {
-                    let wall = layout::settle(&old.wall, keep, &aspects, frame)?;
-                    return Some((wall, settled));
+        let scales: Vec<f32> = list
+            .iter()
+            .map(|entry| {
+                if file_kind(entry) == FileKind::Image
+                    && self.photos.custom_sizes.folder.as_deref() == self.current_path()
+                {
+                    self.photos
+                        .custom_sizes
+                        .values
+                        .get(entry.name.as_ref())
+                        .copied()
+                        .unwrap_or(1.)
+                } else {
+                    1.
                 }
-                let end = wall_end(list, &places);
-                let wall = layout::rearrange(&old.wall, &places, &aspects, frame, end)?;
-                Some((wall, settled))
             })
-            .unwrap_or_else(|| {
-                self.photos.gone.borrow_mut().clear();
-                self.photos.before.borrow_mut().clear();
-                self.photos.renamed.borrow_mut().clear();
-                (layout::masonry(&aspects, frame), Some(0))
-            });
+            .collect();
+        let custom = scales.iter().any(|scale| (scale - 1.).abs() > 0.001);
+        let (wall, settled) = if custom {
+            (layout::masonry_scaled(&aspects, &scales, frame), None)
+        } else {
+            in_place
+                .and_then(|(old, places)| {
+                    let settled = self.photos_settled(old, list, &places);
+                    if let Some(keep) = settled {
+                        let wall = layout::settle(&old.wall, keep, &aspects, frame)?;
+                        return Some((wall, settled));
+                    }
+                    let end = wall_end(list, &places);
+                    let wall = layout::rearrange(&old.wall, &places, &aspects, frame, end)?;
+                    Some((wall, settled))
+                })
+                .unwrap_or_else(|| {
+                    self.photos.gone.borrow_mut().clear();
+                    self.photos.before.borrow_mut().clear();
+                    self.photos.renamed.borrow_mut().clear();
+                    (layout::masonry(&aspects, frame), Some(0))
+                })
+        };
         let timeline = self.photo_timeline(list);
         let (run_labels, year_marks) = timeline.as_ref().map_or_else(Default::default, |t| {
             let labels = t.runs.iter().map(|r| r.period.label().into()).collect();
@@ -870,6 +1024,28 @@ impl Explorer {
         cx.notify();
     }
 
+    /// Resets one picture to its natural grid size and persists the folder's updated sizes.
+    pub(crate) fn reset_photo_size(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(folder) = self.current_path().map(std::path::Path::to_path_buf) else {
+            return;
+        };
+        if self.photos.custom_sizes.folder.as_deref() != Some(folder.as_path())
+            || self.photos.custom_sizes.values.remove(name).is_none()
+        {
+            self.photos.resize = None;
+            return;
+        }
+        self.photos.custom_sizes.revision += 1;
+        self.photos.custom_sizes.reflow_revision += 1;
+        self.photos.resize = None;
+        if let Some(path) = sizes::default_path().filter(|_| !cfg!(test)) {
+            sizes::save_async(path, folder, self.photos.custom_sizes.values.clone());
+        } else if !cfg!(test) {
+            log::warn!("couldn't reset photo size: Arke's roaming folder is unavailable");
+        }
+        cx.notify();
+    }
+
     /// Opens or closes the timeline's jump list.
     pub(super) fn toggle_photo_jump(&mut self, cx: &mut Context<Self>) {
         self.photos.jump_open = !self.photos.jump_open;
@@ -886,11 +1062,212 @@ impl Explorer {
     }
 
     /// The view mode is changing to `mode`: leaving the wall stops reading headers.
-    pub(super) fn photos_view_changed(&mut self, mode: ViewMode) {
+    pub(super) fn photos_view_changed(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
         if mode != ViewMode::Photos {
             self.photos.headers.stop();
             self.photos.jump_open = false;
+        } else {
+            self.load_photo_sizes(cx);
         }
+    }
+
+    /// Starts reading this folder's remembered photo sizes, if Photos has just been opened on it.
+    pub(super) fn load_photo_sizes(&mut self, cx: &mut Context<Self>) {
+        let Some(folder) = self.current_path().map(std::path::Path::to_path_buf) else {
+            return;
+        };
+        if self.photos.custom_sizes.folder.as_deref() == Some(folder.as_path())
+            && (self.photos.custom_sizes.loaded || self.photos.custom_sizes.load_id > 0)
+        {
+            return;
+        }
+        self.photos.custom_sizes.folder = Some(folder.clone());
+        self.photos.custom_sizes.values.clear();
+        self.photos.custom_sizes.loaded = true;
+        self.photos.custom_sizes.load_id += 1;
+        let load_id = self.photos.custom_sizes.load_id;
+        let Some(path) = sizes::default_path().filter(|_| !cfg!(test)) else {
+            if !cfg!(test) {
+                log::warn!("couldn't load photo sizes: Arke's roaming folder is unavailable");
+            }
+            self.photos.custom_sizes.revision += 1;
+            return;
+        };
+        self.photos.custom_sizes.loaded = false;
+        let (tx, rx) = flume::bounded(1);
+        let load_folder = folder.clone();
+        crate::explorer::spawn_thread("photo-sizes-load", move || {
+            let result = sizes::load(&path, &load_folder).map_err(|error| error.to_string());
+            let _ = tx.send(result);
+        });
+        cx.spawn(async move |this, cx| {
+            let result = rx.recv_async().await;
+            let _ = this.update(cx, |this, cx| {
+                if this.photos.custom_sizes.folder.as_deref() != Some(folder.as_path())
+                    || this.photos.custom_sizes.load_id != load_id
+                {
+                    return;
+                }
+                this.photos.custom_sizes.values = match result {
+                    Ok(Ok(sizes)) => sizes,
+                    Ok(Err(error)) => {
+                        log::warn!("{error}");
+                        HashMap::new()
+                    }
+                    Err(error) => {
+                        log::warn!("couldn't receive photo sizes: {error}");
+                        HashMap::new()
+                    }
+                };
+                this.photos.custom_sizes.loaded = true;
+                this.photos.custom_sizes.revision += 1;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// A corner grip starts resizing only after this folder's saved sizes have arrived.
+    pub(crate) fn photo_resize_started(
+        &mut self,
+        name: &str,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(folder) = self.current_path().map(std::path::Path::to_path_buf) else {
+            return;
+        };
+        if !self.photos.custom_sizes.loaded
+            || self.photos.custom_sizes.folder.as_deref() != Some(folder.as_path())
+        {
+            return;
+        }
+        let Some(column) = self.photo_laid().map(|laid| laid.wall.col_w) else {
+            return;
+        };
+        let scale = self
+            .photos
+            .custom_sizes
+            .values
+            .get(name)
+            .copied()
+            .unwrap_or(1.);
+        self.photos.resize = Some(PhotoResize {
+            folder,
+            name: name.to_owned(),
+            start: position,
+            scale,
+            column: column.max(1.),
+            changed: false,
+        });
+        self.photos.reflow.borrow_mut().slides.remove(name);
+        self.activate_on_press(cx);
+    }
+
+    /// Applies a continuous corner drag to the tile's scale and redraws the reflowed wall.
+    pub(crate) fn photo_resize_moved(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(drag) = self.photos.resize.as_ref() else {
+            return;
+        };
+        let delta = (f32::from(position.x - drag.start.x) + f32::from(position.y - drag.start.y))
+            / (2. * drag.column);
+        let laid_out = self.list_bounds.get().size.width;
+        let width = if laid_out > px(0.) {
+            laid_out
+        } else {
+            self.measured.pane_width - crate::explorer::layout::paper_margin()
+        };
+        let frame = self.photo_frame(width);
+        let max_scale = ((frame.width - 2. * frame.side).max(1.) / drag.column).clamp(0.5, 3.);
+        let scale = (drag.scale + delta).clamp(0.5, max_scale);
+        let Some(drag) = self.photos.resize.as_mut() else {
+            return;
+        };
+        if (self
+            .photos
+            .custom_sizes
+            .values
+            .get(&drag.name)
+            .copied()
+            .unwrap_or(1.)
+            - scale)
+            .abs()
+            < 0.005
+        {
+            return;
+        }
+        if (scale - 1.).abs() < 0.001 {
+            self.photos.custom_sizes.values.remove(&drag.name);
+        } else {
+            self.photos
+                .custom_sizes
+                .values
+                .insert(drag.name.clone(), scale);
+        }
+        self.photos.custom_sizes.revision += 1;
+        self.photos.custom_sizes.reflow_revision += 1;
+        drag.changed = true;
+        cx.notify();
+    }
+
+    /// Saves the current folder's custom sizes after a resize ends.
+    pub(crate) fn photo_resize_ended(&mut self) {
+        let Some(drag) = self.photos.resize.take() else {
+            return;
+        };
+        if !drag.changed
+            || self.photos.custom_sizes.folder.as_deref() != Some(drag.folder.as_path())
+        {
+            return;
+        }
+        let Some(path) = sizes::default_path().filter(|_| !cfg!(test)) else {
+            if !cfg!(test) {
+                log::warn!("couldn't save photo sizes: Arke's roaming folder is unavailable");
+            }
+            return;
+        };
+        sizes::save_async(path, drag.folder, self.photos.custom_sizes.values.clone());
+    }
+
+    /// Resets the sizes for this folder and persists the reset off the UI thread.
+    pub(crate) fn reset_photo_sizes(&mut self, cx: &mut Context<Self>) {
+        let Some(folder) = self.current_path().map(std::path::Path::to_path_buf) else {
+            return;
+        };
+        self.photos.custom_sizes.folder = Some(folder.clone());
+        self.photos.custom_sizes.load_id += 1;
+        self.photos.custom_sizes.loaded = true;
+        self.photos.custom_sizes.values.clear();
+        self.photos.custom_sizes.revision += 1;
+        self.photos.custom_sizes.reflow_revision += 1;
+        self.photos.resize = None;
+        if let Some(path) = sizes::default_path().filter(|_| !cfg!(test)) {
+            sizes::save_async(path, folder, HashMap::new());
+        } else if !cfg!(test) {
+            log::warn!("couldn't reset photo sizes: Arke's roaming folder is unavailable");
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn photo_hovered(&mut self, ix: usize, hovered: bool, cx: &mut Context<Self>) {
+        if hovered {
+            if self.photos.hovered != Some(ix) {
+                self.photos.hovered = Some(ix);
+                cx.notify();
+            }
+        } else if self.photos.hovered == Some(ix) {
+            self.photos.hovered = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn photo_size(&self, name: &str) -> f32 {
+        self.photos
+            .custom_sizes
+            .values
+            .get(name)
+            .copied()
+            .unwrap_or(1.)
     }
 
     /// Headers read in the background arrived.

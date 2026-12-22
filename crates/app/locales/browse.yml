@@ -1384,6 +1384,22 @@ view.photo_size:
   it: Dimensione immagini
   pl: Rozmiar zdjęć
   uk: Розмір фотографій
+photos.reset_sizes:
+  en: "Reset photo sizes"
+  zh-TW: "重設相片大小"
+  zh-CN: "重置照片大小"
+  de: Fotogrößen zurücksetzen
+  es: Restablecer tamaños de fotos
+  pt-BR: Redefinir tamanhos das fotos
+  ja: 写真のサイズをリセット
+  ru: "Сбросить размеры фотографий"
+  fr: "Réinitialiser la taille des photos"
+  ko: "사진 크기 초기화"
+  th: รีเซ็ตขนาดรูปภาพ
+  vi: Đặt lại kích cỡ ảnh
+  it: Reimposta dimensioni foto
+  pl: Resetuj rozmiary zdjęć
+  uk: Скинути розміри фотографій
 # ─── List view (#364): small icons and names in columns, scrolled sideways, as File Explorer's
 # "List" (the view switcher, the View menu, Settings' default view).
 view.list:
