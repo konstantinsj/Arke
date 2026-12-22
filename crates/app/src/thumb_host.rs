@@ -188,8 +188,10 @@ fn make(
     video_thumbnail_percent: u8,
 ) -> Result<Thumbnail, String> {
     match kind {
-        Kind::Video => ffmpeg_video_thumbnail(path, max_side, video_thumbnail_percent)
-            .or_else(|| crate::platform::sys::make_video_thumbnail(path, max_side)),
+        Kind::Video => match ffmpeg_video_thumbnail(path, max_side, video_thumbnail_percent) {
+            Some(thumb) => Ok(thumb),
+            None => crate::platform::sys::make_video_thumbnail(path, max_side),
+        },
         Kind::Pdf => crate::platform::sys::render_pdf_page(path, 0, (max_side, max_side))
             .map(|r| r.image)
             .map_err(|e| match &e {
