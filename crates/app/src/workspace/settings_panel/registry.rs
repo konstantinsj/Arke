@@ -734,6 +734,16 @@ pub(super) static ROWS: &[Row] = &[
     .words(&["cache"])
     .holds(on_off!(show_thumbnails)),
     Row::new(
+        (P::Browsing, G::Shown, 55),
+        "video-thumbnail-percent",
+        "settings.video_thumbnail_percent",
+        files::video_thumbnail_percent,
+    )
+    .sub()
+    .holds(plain!(video_thumbnail_percent, |s| {
+        Cow::Owned(format!("{}%", s.video_thumbnail_percent))
+    })),
+    Row::new(
         (P::Browsing, G::Shown, 60),
         "network-thumbnails",
         "settings.network_thumbnails",

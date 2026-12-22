@@ -446,6 +446,10 @@ impl Explorer {
     /// The wall for `list`: laid out in place from `old` when only a little changed (a picture
     /// came or went, renamed, a header read), so the columns that didn't change stay as they
     /// were; else from scratch.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keeps the photo wall layout decisions together"
+    )]
     fn lay_out_photos(
         &self,
         list: &Arc<Vec<Entry>>,
@@ -492,8 +496,10 @@ impl Explorer {
         let scales: Vec<f32> = list
             .iter()
             .map(|entry| {
-                if file_kind(entry) == FileKind::Image
-                    && self.photos.custom_sizes.folder.as_deref() == self.current_path()
+                if matches!(
+                    file_kind(entry),
+                    FileKind::Image | FileKind::Video | FileKind::Shortcut
+                ) && self.photos.custom_sizes.folder.as_deref() == self.current_path()
                 {
                     self.photos
                         .custom_sizes
@@ -1063,11 +1069,11 @@ impl Explorer {
 
     /// The view mode is changing to `mode`: leaving the wall stops reading headers.
     pub(super) fn photos_view_changed(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
-        if mode != ViewMode::Photos {
+        if mode == ViewMode::Photos {
+            self.load_photo_sizes(cx);
+        } else {
             self.photos.headers.stop();
             self.photos.jump_open = false;
-        } else {
-            self.load_photo_sizes(cx);
         }
     }
 

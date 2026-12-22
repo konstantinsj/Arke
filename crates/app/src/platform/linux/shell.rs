@@ -821,8 +821,17 @@ impl Shell for SystemShell {
         path: &Path,
         max_side: u32,
     ) -> Result<Option<arke_core::thumbs::Thumbnail>, ShellError> {
+        self.video_thumbnail_at(path, max_side, 15)
+    }
+
+    fn video_thumbnail_at(
+        &self,
+        path: &Path,
+        max_side: u32,
+        percent: u8,
+    ) -> Result<Option<arke_core::thumbs::Thumbnail>, ShellError> {
         debug_assert!(!arke_core::fs::is_ui_thread());
-        Ok(arke_platform::linux::thumbnailer::thumbnail(path, max_side).picture())
+        Ok(arke_platform::linux::thumbnailer::thumbnail_at(path, max_side, percent).picture())
     }
 
     /// The desktop's PDF thumbnailer's, else the first page from poppler's tools (`pdf.rs`).

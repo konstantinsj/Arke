@@ -229,7 +229,7 @@ impl Explorer {
             .filter_map(|&ix| entries.get(ix).map(|e| Arc::clone(&e.name)))
             .collect();
         let flash = self.copy_flash_flags(&names, cx);
-        let images = self.photo_media(&entries, laid, shown, ahead, cx);
+        let (images, video_items) = self.photo_media(&entries, laid, shown, ahead, cx);
         // Items with no header to read (videos, documents) take their thumbnail's shape.
         let scale = self.measured.ui_scale;
         let icon = tile_icon(laid.wall.col_w);
@@ -272,6 +272,9 @@ impl Explorer {
                     exact: laid.exact.get(ix).copied().unwrap_or(false),
                     size: (cell.w, cell.h),
                     unread,
+                    video: file_kind(entry) == FileKind::Video
+                        || maybe_transport_stream(entry)
+                        || video_items.get(k).copied().unwrap_or(false),
                 };
                 let rename = renaming
                     .as_ref()
@@ -382,7 +385,6 @@ impl Explorer {
         let picture = decor
             .picture()
             .filter(|image| is_picture(image, icon, scale));
-        let video = file_kind(entry) == FileKind::Video || maybe_transport_stream(entry);
         let pictured =
             picture.is_some() || awaits_picture(file_kind(entry) == FileKind::Image, state.unread);
         let body: AnyElement = match picture {
@@ -426,13 +428,13 @@ impl Explorer {
             None if pictured => Some(hover_name(decor.name_on_picture(), &group)),
             None => Some(tile_name(decor.name_text())),
         };
-        let play = (video && picture.is_some()).then(play_mark);
+        let play = (state.video && picture.is_some()).then(play_mark);
         let corner = self.corner_marks(ix, entry, decor);
         let check = self.tile_check(ix, state.selected, cx);
         let ime_anchor =
             (state.focused && self.cursor == Some(ix)).then(|| self.ime_anchor_probe());
         let place = self.photo_drop_place(ix, cx);
-        let is_photo = file_kind(entry) == FileKind::Image;
+        let is_photo = file_kind(entry) == FileKind::Image || state.video;
         let resizing = self
             .photos
             .resize
@@ -581,17 +583,18 @@ impl Explorer {
         shown: &[usize],
         ahead: &[usize],
         cx: &mut Context<Self>,
-    ) -> Vec<Option<ItemPicture>> {
+    ) -> (Vec<Option<ItemPicture>>, Vec<bool>) {
         if let (Some(&lo), Some(&hi)) = (shown.first(), shown.last()) {
             self.folder_sizes_shown(entries, lo..hi + 1, cx);
             self.cloud_items_shown(entries, lo..hi + 1, cx);
         }
         let Some(dir) = self.current_path().map(Path::to_path_buf) else {
-            return vec![None; shown.len()];
+            return (vec![None; shown.len()], vec![false; shown.len()]);
         };
         // Elsewhere (network shares) only type icons: they read no file.
         let allowed = self.media_ok(&dir, cx);
         let thumbnails = self.display.show_thumbnails;
+        let video_percent = self.display.video_thumbnail_percent;
         let scale = self.measured.ui_scale;
         let icon = tile_icon(laid.wall.col_w);
         let icon_px = icon_source_px(f32::from(icon), scale);
@@ -607,7 +610,7 @@ impl Explorer {
         // A shortcut to a picture shows the picture's thumbnail (#1660).
         let shortcuts = if allowed {
             let wanted = shown.iter().chain(ahead).map(|&ix| (ix, px_of(ix)));
-            self.shortcut_keys(&dir, entries, wanted, cx)
+            self.shortcut_keys(&dir, entries, wanted, video_percent, cx)
         } else {
             std::collections::HashMap::new()
         };
@@ -619,7 +622,10 @@ impl Explorer {
             } else {
                 MediaKey::unread(&dir, entry, thumbnails)
             };
-            key.map(|k| k.with_icon_sizes(icon_px, own_px(ix)))
+            key.map(|k| {
+                k.with_video_thumbnail_percent(video_percent)
+                    .with_icon_sizes(icon_px, own_px(ix))
+            })
         };
         let key = |ix: usize| {
             let key = match shortcuts.get(&ix) {
@@ -649,14 +655,20 @@ impl Explorer {
         let view = cx.entity_id();
         self.media.update(cx, |m, cx| m.want(view, wanted, cx));
         let media = self.media.read(cx);
-        keys.iter()
+        let video_items = keys
+            .iter()
+            .map(|key| key.as_ref().is_some_and(MediaKey::is_video_clip))
+            .collect();
+        let images = keys
+            .iter()
             .zip(&was)
             .map(|(k, was)| {
                 k.as_ref()
                     .and_then(|k| media.picture(k))
                     .or_else(|| was.as_ref().and_then(|w| media.picture(w)))
             })
-            .collect()
+            .collect();
+        (images, video_items)
     }
 
     /// The timeline bar: the period at the top of the screen, a button opening the jump list (the
@@ -842,6 +854,8 @@ struct TileState {
     /// The folder is a network location whose pictures are not read (the setting is off): a
     /// picture shows its type's icon and name, not a blank tile that never fills.
     unread: bool,
+    /// The thumbnail is a resolved video, including a shortcut to a video.
+    video: bool,
 }
 
 /// `image` over a whole tile of `size`. In pixels, both ways: GPUI gives an image without a width

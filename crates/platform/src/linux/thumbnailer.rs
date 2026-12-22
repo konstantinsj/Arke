@@ -452,12 +452,14 @@ pub struct Job<'a> {
     pub output: &'a Path,
     /// The longest side the picture should have (`%s`).
     pub size: u32,
+    /// The video frame's position in percent (`%p`).
+    pub video_percent: u8,
 }
 
 /// `exec` split into words as GLib does (quotes undone), with its codes filled in: `%i` the
-/// file's path, `%u` its URI, `%o` the picture to write, `%s` its size, `%%` a `%`. A code is
-/// filled in inside its word and never splits it: a name with spaces stays one argument, and
-/// nothing goes through a shell. `None` for an unknown code, a quote left open, or a line that
+/// file's path, `%u` its URI, `%o` the picture to write, `%s` its size, `%p` its video position,
+/// `%%` a `%`. A code is filled in inside its word and never splits it: a name with spaces stays
+/// one argument, and nothing goes through a shell. `None` for an unknown code, a quote left open, or a line that
 /// doesn't name both the file and the picture, which GNOME refuses too.
 pub fn command(exec: &str, job: &Job<'_>) -> Option<Vec<OsString>> {
     let (mut input, mut output) = (false, false);
@@ -486,6 +488,7 @@ pub fn command(exec: &str, job: &Job<'_>) -> Option<Vec<OsString>> {
                     out.extend_from_slice(job.output.as_os_str().as_bytes());
                 }
                 b's' => out.extend_from_slice(job.size.to_string().as_bytes()),
+                b'p' => out.extend_from_slice(job.video_percent.to_string().as_bytes()),
                 _ => return None,
             }
         }
@@ -591,7 +594,7 @@ fn video_host_thumbnailer(host: &Path) -> Option<Thumbnailer> {
         return None;
     }
     Some(Thumbnailer {
-        exec: format!("'{}' --thumbnail %i %o %s", path.replace('%', "%%")),
+        exec: format!("'{}' --thumbnail %i %o %s %p", path.replace('%', "%%")),
         program: path.to_owned(),
         types: VIDEO_TYPES.iter().map(|&t| t.to_owned()).collect(),
     })
@@ -778,6 +781,28 @@ pub fn thumbnail(path: &Path, max_side: u32) -> Outcome {
     }
 }
 
+/// A video frame at `percent` of its duration, fitted within `max_side`. Prefer Arke's GStreamer
+/// host so the selected position is honored; use the desktop's thumbnailer if that host fails.
+pub fn thumbnail_at(path: &Path, max_side: u32, percent: u8) -> Outcome {
+    let Some(host) = super::ffprobe::video_host().and_then(video_host_thumbnailer) else {
+        return thumbnail(path, max_side);
+    };
+    if !path.is_absolute() {
+        return Outcome::NoThumbnailer;
+    }
+    let Some(source) = Source::of(path) else {
+        return Outcome::Nothing;
+    };
+    let max_side = max_side.max(1);
+    let (side, _) = bucket(max_side);
+    match make_percent(&host, path, &source, side, percent.min(95)) {
+        Made::Png(png) => {
+            decode_thumbnail(&png, max_side).map_or(Outcome::Nothing, Outcome::Picture)
+        }
+        Made::Failed | Made::Unfinished => thumbnail(path, max_side),
+    }
+}
+
 /// What a thumbnailer's run made.
 enum Made {
     /// The picture, as a PNG within the size asked for.
@@ -790,6 +815,16 @@ enum Made {
 
 /// Runs `thumbnailer` on the file at `path` for a picture `side` wide.
 fn make(thumbnailer: &Thumbnailer, path: &Path, source: &Source, side: u32) -> Made {
+    make_percent(thumbnailer, path, source, side, 15)
+}
+
+fn make_percent(
+    thumbnailer: &Thumbnailer,
+    path: &Path,
+    source: &Source,
+    side: u32,
+    percent: u8,
+) -> Made {
     let output = match Output::new() {
         Ok(output) => output,
         Err(err) => {
@@ -802,6 +837,7 @@ fn make(thumbnailer: &Thumbnailer, path: &Path, source: &Source, side: u32) -> M
         uri: &source.uri,
         output: &output.0,
         size: side,
+        video_percent: percent,
     };
     let Some(line) = command(&thumbnailer.exec, &job) else {
         log::info!("cannot run the thumbnailer {:?}", thumbnailer.exec);
@@ -1125,6 +1161,7 @@ MimeType=video/mp4;video/x-matroska;application/ogg;
             uri: "file:///home/me/my%20clip's.mp4",
             output: Path::new("/tmp/out dir/t.png"),
             size: 256,
+            video_percent: 42,
         };
         let words = |line: Vec<OsString>| -> Vec<String> {
             line.into_iter().map(|w| w.into_string().unwrap()).collect()
@@ -1137,6 +1174,17 @@ MimeType=video/mp4;video/x-matroska;application/ogg;
                 "256",
                 "file:///home/me/my%20clip's.mp4",
                 "/tmp/out dir/t.png"
+            ]
+        );
+        assert_eq!(
+            words(command("arke --thumbnail %i %o %s %p", &job).unwrap()),
+            [
+                "arke",
+                "--thumbnail",
+                "/home/me/my clip's.mp4",
+                "/tmp/out dir/t.png",
+                "256",
+                "42",
             ]
         );
         assert_eq!(
@@ -1227,6 +1275,7 @@ MimeType=video/mp4;video/x-matroska;application/ogg;
             uri: "file:///v/a%20clip.mkv",
             output: Path::new("/tmp/t.png"),
             size: 128,
+            video_percent: 15,
         };
         let line: Vec<String> = command(&host.exec, &job)
             .unwrap()
@@ -1240,7 +1289,8 @@ MimeType=video/mp4;video/x-matroska;application/ogg;
                 "--thumbnail",
                 "/v/a clip.mkv",
                 "/tmp/t.png",
-                "128"
+                "128",
+                "15"
             ]
         );
         assert!(video_host_thumbnailer(Path::new("/opt/it's/arke-video-host")).is_none());

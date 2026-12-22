@@ -1131,6 +1131,8 @@ pub(crate) struct Settings {
     pub(crate) show_extensions: bool,
     /// Thumbnails for images in grid view; type icons when off.
     pub(crate) show_thumbnails: bool,
+    /// Where video thumbnails take their frame from, in percent of the video's duration.
+    pub(crate) video_thumbnail_percent: u8,
     /// Thumbnails on network locations too (shares and mapped drives; never SFTP, WebDAV, FTP or
     /// phones). Reads the files from the server, through the network lane (`media.rs`). On by
     /// default since settings version 4 ([`Settings::migrate_to_4`] switched it on once for older
@@ -1434,6 +1436,7 @@ impl Default for Settings {
             start_location: StartLocation::default(),
             show_extensions: true,
             show_thumbnails: true,
+            video_thumbnail_percent: 15,
             network_thumbnails: true,
             sort_by: SortBy::default(),
             sort_descending: false,

@@ -20,7 +20,7 @@
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -75,6 +75,12 @@ struct Request {
     kind: Kind,
     path: PathBuf,
     max_side: u32,
+    #[serde(default = "default_video_thumbnail_percent")]
+    video_thumbnail_percent: u8,
+}
+
+fn default_video_thumbnail_percent() -> u8 {
+    15
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -142,7 +148,12 @@ pub(crate) fn run() {
                 let hex = bytes.map(|bytes| arke_core::format::hex(&bytes));
                 (hex, None, made.why)
             }
-            kind => match make(kind, &request.path, request.max_side) {
+            kind => match make(
+                kind,
+                &request.path,
+                request.max_side,
+                request.video_thumbnail_percent,
+            ) {
                 Ok(t) => match arke_core::thumb_cache::encode(&t) {
                     Some(bytes) => (Some(arke_core::format::hex(&bytes)), None, None),
                     None => (None, None, Some("the picture could not be encoded".into())),
@@ -170,9 +181,15 @@ pub(crate) fn run() {
 }
 
 #[cfg(not(test))]
-fn make(kind: Kind, path: &Path, max_side: u32) -> Result<Thumbnail, String> {
+fn make(
+    kind: Kind,
+    path: &Path,
+    max_side: u32,
+    video_thumbnail_percent: u8,
+) -> Result<Thumbnail, String> {
     match kind {
-        Kind::Video => crate::platform::sys::make_video_thumbnail(path, max_side),
+        Kind::Video => ffmpeg_video_thumbnail(path, max_side, video_thumbnail_percent)
+            .or_else(|| crate::platform::sys::make_video_thumbnail(path, max_side)),
         Kind::Pdf => crate::platform::sys::render_pdf_page(path, 0, (max_side, max_side))
             .map(|r| r.image)
             .map_err(|e| match &e {
@@ -188,6 +205,60 @@ fn make(kind: Kind, path: &Path, max_side: u32) -> Result<Thumbnail, String> {
 #[cfg(not(test))]
 use crate::platform::sys::make_cloud_thumbnail as make_cloud;
 
+#[cfg(not(test))]
+fn ffmpeg_video_thumbnail(path: &Path, max_side: u32, percent: u8) -> Option<Thumbnail> {
+    let duration = Command::new("ffprobe")
+        .stderr(Stdio::null())
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !duration.status.success() {
+        return None;
+    }
+    let duration = std::str::from_utf8(&duration.stdout)
+        .ok()?
+        .trim()
+        .parse::<f64>()
+        .ok()?;
+    if !duration.is_finite() || duration <= 0. {
+        return None;
+    }
+    let position = duration * f64::from(percent.min(95)) / 100.;
+    let filter = format!(
+        "scale={side}:{side}:force_original_aspect_ratio=decrease",
+        side = max_side.clamp(16, 2048)
+    );
+    let frame = Command::new("ffmpeg")
+        .stderr(Stdio::null())
+        .args(["-v", "error", "-ss"])
+        .arg(position.to_string())
+        .arg("-i")
+        .arg(path)
+        .args(["-frames:v", "1", "-vf"])
+        .arg(filter)
+        .args(["-f", "image2pipe", "-vcodec", "png", "pipe:1"])
+        .output()
+        .ok()?;
+    if !frame.status.success() {
+        return None;
+    }
+    let image = image::load_from_memory(&frame.stdout).ok()?.to_rgba8();
+    let (width, height) = image.dimensions();
+    Some(Thumbnail {
+        width,
+        height,
+        rgba: image.into_raw(),
+    })
+}
+
 /// In tests: `none*` has no thumbnail, `later*` one on its way and a smaller one at hand.
 #[cfg(test)]
 fn make_cloud(path: &Path, max_side: u32, _cached_only: bool) -> CloudThumb {
@@ -196,7 +267,7 @@ fn make_cloud(path: &Path, max_side: u32, _cached_only: bool) -> CloudThumb {
         .map_or_default(|n| n.to_string_lossy().into_owned());
     let pending = name.starts_with("later");
     let side = if pending { max_side / 2 } else { max_side };
-    match make(Kind::Cloud, path, side) {
+    match make(Kind::Cloud, path, side, 15) {
         Ok(picture) => CloudThumb {
             picture: Some(picture),
             pending,
@@ -232,7 +303,12 @@ fn details_of(path: &Path) -> Option<MediaDetails> {
 /// In tests the host is the test binary itself, and file names choose what happens: `hang*` never
 /// answers, `crash*` ends the process, `none*` has no thumbnail, `slow*` takes a moment.
 #[cfg(test)]
-fn make(_kind: Kind, path: &Path, max_side: u32) -> Result<Thumbnail, String> {
+fn make(
+    _kind: Kind,
+    path: &Path,
+    max_side: u32,
+    _video_thumbnail_percent: u8,
+) -> Result<Thumbnail, String> {
     let name = path
         .file_name()
         .map_or_default(|n| n.to_string_lossy().into_owned());
@@ -300,12 +376,22 @@ static PDF_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 /// Windows' thumbnail for a video, fitted within `max_side`, from the host process. `Ok(None)`
 /// when the file has none (unsupported format, no codec, or decoding it hung or crashed twice).
 pub(crate) fn video_thumbnail(path: &Path, max_side: u32) -> Result<Option<Thumbnail>, HostError> {
+    video_thumbnail_at(path, max_side, 15)
+}
+
+/// Windows' thumbnail for a video, requesting a frame at `percent` of its duration.
+pub(crate) fn video_thumbnail_at(
+    path: &Path,
+    max_side: u32,
+    percent: u8,
+) -> Result<Option<Thumbnail>, HostError> {
     // One request at a time: the lock is held until the answer is in.
-    ask(
+    ask_at(
         &mut STATE.get_or_init(Mutex::default).lock(),
         Kind::Video,
         path,
         max_side,
+        percent.min(95),
     )
 }
 
@@ -380,7 +466,17 @@ fn ask(
     path: &Path,
     max_side: u32,
 ) -> Result<Option<Thumbnail>, HostError> {
-    let reply = exchange(state, kind, path, max_side)?;
+    ask_at(state, kind, path, max_side, 15)
+}
+
+fn ask_at(
+    state: &mut State,
+    kind: Kind,
+    path: &Path,
+    max_side: u32,
+    video_thumbnail_percent: u8,
+) -> Result<Option<Thumbnail>, HostError> {
+    let reply = exchange_at(state, kind, path, max_side, video_thumbnail_percent)?;
     let why = reply.as_ref().and_then(|r| r.why.clone());
     if reply.as_ref().is_some_and(|r| r.pdf_missing) {
         note_pdf_missing();
@@ -474,6 +570,16 @@ fn exchange(
     path: &Path,
     max_side: u32,
 ) -> Result<Option<Reply>, HostError> {
+    exchange_at(state, kind, path, max_side, 15)
+}
+
+fn exchange_at(
+    state: &mut State,
+    kind: Kind,
+    path: &Path,
+    max_side: u32,
+    video_thumbnail_percent: u8,
+) -> Result<Option<Reply>, HostError> {
     for attempt in 0..2 {
         if state.host.is_none() {
             if state.blocked_until.is_some_and(|t| Instant::now() < t) {
@@ -501,6 +607,7 @@ fn exchange(
             kind,
             path: path.to_path_buf(),
             max_side,
+            video_thumbnail_percent,
         })
         .map_err(|e| HostError::Unavailable(e.to_string()))?;
         let Some(host) = state.host.as_mut() else {

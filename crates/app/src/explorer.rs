@@ -1328,6 +1328,8 @@ pub(crate) struct DisplayPrefs {
     pub(crate) group: groups::Grouping,
     /// Show thumbnails in the grid (settings).
     pub(crate) show_thumbnails: bool,
+    /// Frame position for video thumbnails in percent.
+    pub(crate) video_thumbnail_percent: u8,
     /// Read images and exe icons on network locations too (settings, off by default).
     pub(crate) network_thumbnails: bool,
     /// Names given to mapped drives and network places (settings), shown for their roots.
@@ -1356,6 +1358,7 @@ impl DisplayPrefs {
             status_chip: settings.status_chip,
             group: settings.default_grouping(),
             show_thumbnails: settings.show_thumbnails,
+            video_thumbnail_percent: settings.video_thumbnail_percent,
             network_thumbnails: settings.network_thumbnails,
             place_names: settings.place_names.clone(),
             language: crate::settings::Language::System,
@@ -1727,6 +1730,10 @@ impl Explorer {
         (events_tx, dir_service, search, event_loop)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "applies each shared setting to the pane in one pass"
+    )]
     fn on_settings_changed(&mut self, settings: Entity<SettingsStore>, cx: &mut Context<Self>) {
         // Every pane of every window runs this at each change: what it needs is read from the
         // shared settings, which are not copied (only the names map, when it changed).
@@ -1750,6 +1757,7 @@ impl Explorer {
             self.display.show_checkboxes = settings.show_checkboxes;
             self.display.status_chip = settings.status_chip;
             self.display.show_thumbnails = settings.show_thumbnails;
+            self.display.video_thumbnail_percent = settings.video_thumbnail_percent;
             self.display.network_thumbnails = settings.network_thumbnails;
             if self.display.place_names != settings.place_names {
                 self.display.place_names = settings.place_names.clone();

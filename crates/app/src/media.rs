@@ -202,6 +202,8 @@ pub(crate) struct MediaKey {
     /// Longest side to decode a thumbnail at. For system icons the physical size they are drawn at
     /// (see [`icon_source_px`]), or 0 for the fixed [`SYSTEM_ICON_SIZE`].
     px: u32,
+    /// Requested frame position for video files; unused for other media.
+    video_thumbnail_percent: u8,
 }
 
 /// Per extension: whether the registered icon is the file itself (so no type icon exists), as
@@ -693,6 +695,7 @@ impl MediaKey {
                 size: entry.size,
                 kind: MediaKind::Thumbnail,
                 px,
+                video_thumbnail_percent: 15,
             });
         }
         // A type the theme has no icon for but Windows has a thumbnail provider for (a macro
@@ -711,6 +714,7 @@ impl MediaKey {
                 size: entry.size,
                 kind: MediaKind::Video,
                 px,
+                video_thumbnail_percent: 15,
             });
         }
         if wants_type_icon(entry)
@@ -725,6 +729,7 @@ impl MediaKey {
                 size: entry.size,
                 kind: MediaKind::SystemIcon,
                 px: 0,
+                video_thumbnail_percent: 15,
             });
         }
         if let Some(key) = Self::type_icon(entry) {
@@ -765,6 +770,7 @@ impl MediaKey {
             size: entry.size,
             kind,
             px,
+            video_thumbnail_percent: 15,
         })
     }
 
@@ -784,6 +790,7 @@ impl MediaKey {
                     size: entry.size,
                     kind: MediaKind::Device,
                     px: DEVICE_PX,
+                    video_thumbnail_percent: 15,
                 });
             }
         }
@@ -803,6 +810,7 @@ impl MediaKey {
                 size: 0,
                 kind: MediaKind::FolderIcon,
                 px: 0,
+                video_thumbnail_percent: 15,
             })
     }
 
@@ -819,7 +827,12 @@ impl MediaKey {
     /// thumbnail size). `None` for a folder that shows none ([`Self::shows_pictures`]) or that was
     /// found to hold none. The folder's modified time is part of the key, so adding or removing
     /// a file makes a new one.
-    pub(crate) fn folder_pictures(dir: &Path, entry: &Entry, px: u32) -> Option<Self> {
+    pub(crate) fn folder_pictures(
+        dir: &Path,
+        entry: &Entry,
+        px: u32,
+        video_thumbnail_percent: u8,
+    ) -> Option<Self> {
         if !Self::shows_pictures(entry) {
             return None;
         }
@@ -831,6 +844,7 @@ impl MediaKey {
             size: 0,
             kind: MediaKind::FolderPictures,
             px,
+            video_thumbnail_percent: video_thumbnail_percent.min(95),
         })
     }
 
@@ -843,6 +857,7 @@ impl MediaKey {
             size: 0,
             kind: MediaKind::FolderIcon,
             px,
+            video_thumbnail_percent: 15,
         }
     }
 
@@ -863,6 +878,7 @@ impl MediaKey {
             size: 0,
             kind,
             px,
+            video_thumbnail_percent: 15,
         }
     }
 
@@ -903,6 +919,22 @@ impl MediaKey {
             self.px = px;
         }
         self
+    }
+
+    /// Uses the selected frame position for a video clip, leaving other provider thumbnails alone.
+    pub(crate) fn with_video_thumbnail_percent(mut self, percent: u8) -> Self {
+        if self.kind == MediaKind::FolderPictures || self.is_video_clip() {
+            self.video_thumbnail_percent = percent.min(95);
+        }
+        self
+    }
+
+    pub(crate) fn is_video_clip(&self) -> bool {
+        self.kind == MediaKind::Video
+            && self.path.extension().is_some_and(|ext| {
+                let ext = ext.to_string_lossy().to_lowercase();
+                arke_core::filetype::kind_for_extension(&ext) == FileKind::Video
+            })
     }
 
     /// For a JPEG's thumbnail bigger than its EXIF preview can be ([`PREVIEW_COVERS`]): the key of
@@ -953,6 +985,9 @@ impl MediaKey {
                 _ => self.size,
             },
             px: self.px,
+            video_thumbnail_percent: (self.is_video_clip()
+                || self.kind == MediaKind::FolderPictures)
+                .then_some(self.video_thumbnail_percent),
         }
     }
 }
@@ -1211,6 +1246,7 @@ fn folder_pictures(
     turns: &DiskTurns,
     dir: &Path,
     px: u32,
+    video_thumbnail_percent: u8,
 ) -> Option<Thumbnail> {
     #[cfg(test)]
     FOLDER_PICTURE_READS.lock().push(dir.to_path_buf());
@@ -1223,17 +1259,19 @@ fn folder_pictures(
             break;
         }
         let path = dir.join(&*entry.name);
+        let is_video = arke_core::folder_pictures::is_video(&entry);
         let key = ThumbKey {
             path: path.clone(),
             modified: entry.modified,
             size: entry.size,
             px,
+            video_thumbnail_percent: is_video.then_some(video_thumbnail_percent),
         };
         let photo = thumb_cache().load(&key, || {
-            if arke_core::folder_pictures::is_video(&entry) {
+            if is_video {
                 // None when the host can't be asked or Windows has no frame: the next one is
                 // taken instead.
-                return match shell.video_thumbnail(&path, px.max(1)) {
+                return match shell.video_thumbnail_at(&path, px.max(1), video_thumbnail_percent) {
                     Ok(frame) => frame,
                     Err(e) => {
                         log::info!("folder picture: no frame of {}: {e}", path.display());
@@ -1583,7 +1621,7 @@ fn video_loader(
                 #[cfg(not(windows))]
                 let _turn = turn.as_ref().map(|turn| turn.lock());
                 shell
-                    .video_thumbnail(&key.path, key.px.max(1))
+                    .video_thumbnail_at(&key.path, key.px.max(1), key.video_thumbnail_percent)
                     .unwrap_or_else(|_| {
                         unavailable = true;
                         None
@@ -1861,7 +1899,14 @@ impl MediaStore {
             // and keeps the plain folder icon, which is what it shows until then.
             Loader::new("folder-pictures", 2, move |key: &MediaKey| {
                 let thumb = thumb_cache().load(&key.thumb_key(), || {
-                    folder_pictures(fs.as_ref(), shell.as_ref(), &turns, &key.path, key.px)
+                    folder_pictures(
+                        fs.as_ref(),
+                        shell.as_ref(),
+                        &turns,
+                        &key.path,
+                        key.px,
+                        key.video_thumbnail_percent,
+                    )
                 });
                 if thumb.is_none() {
                     remember_no_preview(key);
@@ -2946,6 +2991,7 @@ mod icon_fit_tests {
             size: 1,
             kind,
             px: 0,
+            video_thumbnail_percent: 15,
         };
         assert_eq!(key(MediaKind::SystemIcon).with_icon_px(20).px, 20);
         assert_eq!(key(MediaKind::Thumbnail).with_icon_px(20).px, 0);
@@ -3004,7 +3050,7 @@ mod folder_picture_tests {
     #[test]
     fn only_plain_local_folders_get_their_pictures() {
         let dir = Path::new(r"C:\album");
-        let key = |entry: &Entry| MediaKey::folder_pictures(dir, entry, 192);
+        let key = |entry: &Entry| MediaKey::folder_pictures(dir, entry, 192, 15);
         let plain = key(&folder(EntryKind::Dir, 0x10, 1)).expect("a plain folder");
         assert_eq!(plain.kind, MediaKind::FolderPictures);
         assert_eq!(
@@ -3025,7 +3071,8 @@ mod folder_picture_tests {
     #[test]
     fn a_changed_folder_is_asked_again_and_an_empty_one_is_remembered_until_then() {
         let dir = Path::new(r"C:\album-key");
-        let at = |secs, px| MediaKey::folder_pictures(dir, &folder(EntryKind::Dir, 0x10, secs), px);
+        let at =
+            |secs, px| MediaKey::folder_pictures(dir, &folder(EntryKind::Dir, 0x10, secs), px, 15);
         let before = at(1, 96).expect("a key");
         assert_ne!(
             before,
@@ -3109,6 +3156,7 @@ mod network_lane_tests {
             size: 40 << 20,
             kind,
             px: 256,
+            video_thumbnail_percent: 15,
         }
     }
 
@@ -3322,6 +3370,30 @@ mod shell_fallback_tests {
     fn route(name: &str, size: u64, attributes: u32, thumbnails: bool) -> Option<MediaKind> {
         let entry = Entry::new(name, EntryKind::File, size, None, attributes);
         MediaKey::for_entry(Path::new(r"C:\pics"), &entry, thumbnails).map(|key| key.kind)
+    }
+
+    #[cfg(test)]
+    mod video_thumbnail_key_tests {
+        use super::{MediaKey, MediaKind};
+        use arke_core::{Entry, EntryKind};
+        use std::path::Path;
+
+        #[test]
+        fn video_frame_position_is_part_of_the_disk_cache_key() {
+            let entry = Entry::new("clip.mp4", EntryKind::File, 4096, None, 0);
+            let key =
+                MediaKey::sized(Path::new(r"C:\clips"), &entry, Some(256)).expect("video key");
+            assert_eq!(key.kind, MediaKind::Video);
+
+            let zero = key.clone().with_video_thumbnail_percent(0).thumb_key();
+            let middle = key.clone().with_video_thumbnail_percent(45).thumb_key();
+            let upper = key.with_video_thumbnail_percent(255).thumb_key();
+            assert_eq!(zero.video_thumbnail_percent, Some(0));
+            assert_eq!(middle.video_thumbnail_percent, Some(45));
+            assert_eq!(upper.video_thumbnail_percent, Some(95));
+            assert_ne!(zero, middle);
+            assert_ne!(middle, upper);
+        }
     }
 
     #[test]

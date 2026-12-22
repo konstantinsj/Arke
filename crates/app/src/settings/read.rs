@@ -53,6 +53,12 @@ fn lenient<T: DeserializeOwned + Default>(
     Ok(())
 }
 
+fn video_thumbnail_percent(value: Value) -> serde_json::Result<u8> {
+    let percent = u64::deserialize(value)
+        .map_err(|err| serde_json::Error::custom(format_args!("video_thumbnail_percent: {err}")))?;
+    Ok(percent.min(95) as u8)
+}
+
 impl<'de> Deserialize<'de> for Settings {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         from_keys(Map::deserialize(deserializer)?).map_err(D::Error::custom)
@@ -64,6 +70,7 @@ impl<'de> Deserialize<'de> for Settings {
 macro_rules! settings {
     (
         plain: $($plain:ident)*;
+        custom: $($custom:ident)*;
         lenient: $($lenient:ident)*;
         sections: $($sections:ident)*;
         keys: $($list:ident)*;
@@ -74,12 +81,13 @@ macro_rules! settings {
             let Settings {
                 version,
                 other,
-                $($plain,)* $($lenient,)* $($sections,)* $($list,)*
+                $($plain,)* $($custom,)* $($lenient,)* $($sections,)* $($list,)*
             } = &mut settings;
             // New settings are of this version; a file without one is from before versions.
             *version = 0;
             plain(&mut keys, "version", version)?;
             $(plain(&mut keys, stringify!($plain), $plain)?;)*
+            $(with(&mut keys, stringify!($custom), $custom, video_thumbnail_percent)?;)*
             $(lenient(&mut keys, stringify!($lenient), $lenient)?;)*
             $(with(&mut keys, stringify!($sections), $sections, known_sections)?;)*
             $(with(&mut keys, stringify!($list), $list, string_list)?;)*
@@ -126,6 +134,8 @@ settings! {
         redirection_guard_by_policy taskbar_pins_id whats_new_auto whats_new_seen
         whats_new_previewed open_with_extra autostart start_menu start_menu_offered
         onboarding_done onboarding_offered;
+    custom:
+        video_thumbnail_percent;
     lenient:
         tab_layout tab_strip_place new_tab last_tab density search_default theme dark_shade accent
         tint material copy_path_style start_location sort_by folders default_view nav_scope
@@ -135,4 +145,23 @@ settings! {
     keys:
         sidebar_order pane_bar_order pane_bar_hidden nav_hidden nav_sidebar_top nav_pane_bar
         home_hidden;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+
+    #[test]
+    fn video_thumbnail_position_defaults_and_clamps() {
+        let defaults: Settings = serde_json::from_str("{}").expect("default settings");
+        assert_eq!(defaults.video_thumbnail_percent, 15);
+
+        let zero: Settings =
+            serde_json::from_str(r#"{"video_thumbnail_percent":0}"#).expect("zero is valid");
+        assert_eq!(zero.video_thumbnail_percent, 0);
+
+        let high: Settings =
+            serde_json::from_str(r#"{"video_thumbnail_percent":255}"#).expect("u8 is valid");
+        assert_eq!(high.video_thumbnail_percent, 95);
+    }
 }

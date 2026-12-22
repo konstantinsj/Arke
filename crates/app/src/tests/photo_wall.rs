@@ -192,7 +192,7 @@ fn a_photo_corner_resizes_and_reset_restores_the_wall(cx: &mut TestAppContext) {
         }
     }
 
-    view.update(cx, |this, cx| this.reset_photo_sizes(cx));
+    view.update(cx, super::super::explorer::Explorer::reset_photo_sizes);
     redraw(cx);
     assert_eq!(cells(&view, cx), before);
 }

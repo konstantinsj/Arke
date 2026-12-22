@@ -2106,6 +2106,17 @@ impl Shell for RemoteShell {
         }
         self.inner.video_thumbnail(path, max_side)
     }
+    fn video_thumbnail_at(
+        &self,
+        path: &Path,
+        max_side: u32,
+        percent: u8,
+    ) -> Result<Option<arke_core::thumbs::Thumbnail>, ShellError> {
+        if off_disk(path) {
+            return Ok(None);
+        }
+        self.inner.video_thumbnail_at(path, max_side, percent)
+    }
     fn cloud_thumbnail(
         &self,
         path: &Path,

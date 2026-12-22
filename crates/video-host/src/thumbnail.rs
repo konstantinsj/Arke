@@ -1,6 +1,5 @@
-//! `--thumbnail <file> <out.png> <size>`: a frame a tenth of the way into a video, no larger than
-//! `size` on its longer side, written as a PNG, as a desktop thumbnailer would (Arke runs it like
-//! one where the desktop has none for videos: `arke_platform`'s `linux/thumbnailer.rs`).
+//! `--thumbnail <file> <out.png> <size> [percent]`: a frame at the chosen point in a video's
+//! duration, no larger than `size` on its longer side, written as a PNG.
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -14,8 +13,8 @@ use gstreamer_video::prelude::*;
 /// Longest a step (loading, seeking) may take.
 const TIMEOUT: gst::ClockTime = gst::ClockTime::from_seconds(6);
 
-pub(crate) fn run(input: &Path, output: &Path, size: u32) -> ExitCode {
-    match thumbnail(input, output, size.clamp(16, 2048)) {
+pub(crate) fn run(input: &Path, output: &Path, size: u32, percent: u8) -> ExitCode {
+    match thumbnail(input, output, size.clamp(16, 2048), percent.min(95)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             crate::say(&err);
@@ -24,7 +23,7 @@ pub(crate) fn run(input: &Path, output: &Path, size: u32) -> ExitCode {
     }
 }
 
-fn thumbnail(input: &Path, output: &Path, size: u32) -> Result<(), String> {
+fn thumbnail(input: &Path, output: &Path, size: u32, percent: u8) -> Result<(), String> {
     crate::init()?;
     let playbin = gst::ElementFactory::make("playbin")
         .build()
@@ -52,13 +51,12 @@ fn thumbnail(input: &Path, output: &Path, size: u32) -> Result<(), String> {
         .set_state(gst::State::Paused)
         .map_err(|e| e.to_string())?;
     loaded("loading it")?;
-    // A tenth in: past black openings and fades, still the video's own picture.
     if let Some(duration) = playbin.query_duration::<gst::ClockTime>()
-        && duration > gst::ClockTime::from_seconds(3)
+        && duration > gst::ClockTime::from_seconds(0)
     {
-        let at = duration / 10;
+        let at = duration / 100 * u64::from(percent);
         if playbin
-            .seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT, at)
+            .seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, at)
             .is_ok()
         {
             loaded("seeking")?;

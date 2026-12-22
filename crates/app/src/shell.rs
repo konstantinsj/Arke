@@ -1592,6 +1592,17 @@ pub(crate) trait Shell: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Like [`Self::video_thumbnail`], with a frame requested at this percent of the duration.
+    fn video_thumbnail_at(
+        &self,
+        path: &Path,
+        max_side: u32,
+        percent: u8,
+    ) -> Result<Option<arke_core::thumbs::Thumbnail>, ShellError> {
+        let _ = percent;
+        self.video_thumbnail(path, max_side)
+    }
+
     /// The thumbnail of an online-only cloud file (#1317), fitted within `max_side`, without
     /// downloading it: what the system's thumbnail cache holds, or what a sync client known to
     /// make thumbnails from its server (OneDrive) gives, which may say it is still getting one.

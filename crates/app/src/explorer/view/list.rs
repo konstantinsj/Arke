@@ -639,6 +639,7 @@ impl Explorer {
         // Elsewhere (network shares) only type icons: they read no file.
         let allowed = self.media_ok(&dir, cx);
         let thumb_px = (thumbnails && self.display.show_thumbnails).then(|| self.thumbnail_px());
+        let video_percent = self.display.video_thumbnail_percent;
         // A folder shows the pictures it holds (#324) in the icons view from medium icons up, with
         // thumbnails on, and only on local disks: it reads the folder, which a network share or a
         // cloud folder must not be made to do for every subfolder shown.
@@ -664,7 +665,13 @@ impl Explorer {
         let wanted_span =
             range.start.saturating_sub(range.len())..(range.end + range.len()).min(entries.len());
         let shortcuts = if allowed {
-            self.shortcut_keys(&dir, entries, wanted_span.map(|ix| (ix, thumb_px)), cx)
+            self.shortcut_keys(
+                &dir,
+                entries,
+                wanted_span.map(|ix| (ix, thumb_px)),
+                video_percent,
+                cx,
+            )
         } else {
             std::collections::HashMap::new()
         };
@@ -675,12 +682,15 @@ impl Explorer {
                 } else if allowed {
                     folder_px
                         .filter(|_| known.as_ref().is_none_or(|here| here.of(e).is_none()))
-                        .and_then(|px| MediaKey::folder_pictures(&dir, e, px))
+                        .and_then(|px| MediaKey::folder_pictures(&dir, e, px, video_percent))
                         .or_else(|| MediaKey::sized(&dir, e, thumb_px))
                 } else {
                     MediaKey::unread(&dir, e, thumb_px.is_some())
                 };
-                key.map(|k| k.with_icon_sizes(icon_px, own_px))
+                key.map(|k| {
+                    k.with_video_thumbnail_percent(video_percent)
+                        .with_icon_sizes(icon_px, own_px)
+                })
             })
         };
         let keys: Vec<Option<MediaKey>> = range.clone().map(key).collect();
@@ -714,6 +724,7 @@ impl Explorer {
         dir: &Path,
         entries: &[Entry],
         wanted: impl Iterator<Item = (usize, Option<u32>)>,
+        video_percent: u8,
         cx: &mut Context<Self>,
     ) -> std::collections::HashMap<usize, Option<MediaKey>> {
         let mut keys = std::collections::HashMap::new();
@@ -725,7 +736,8 @@ impl Explorer {
                 let path = dir.join(&*entry.name);
                 let key = self
                     .media
-                    .update(cx, |media, cx| media.shown_key(path, entry, px, cx));
+                    .update(cx, |media, cx| media.shown_key(path, entry, px, cx))
+                    .map(|key| key.with_video_thumbnail_percent(video_percent));
                 keys.insert(ix, key);
                 continue;
             }
@@ -740,7 +752,7 @@ impl Explorer {
                 .media
                 .update(cx, |media, cx| media.shortcut_key(&path, entry, px, cx))
             {
-                keys.insert(ix, Some(key));
+                keys.insert(ix, Some(key.with_video_thumbnail_percent(video_percent)));
             }
         }
         keys

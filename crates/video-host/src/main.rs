@@ -5,7 +5,7 @@
 //!   ends it (`crates/app/src/video_host.rs`).
 //! - `--details <file>` prints a video's details (frame size, length, bitrate) as `ffprobe`'s JSON
 //!   would give them, for Arke's preview where `ffprobe` isn't installed (`details.rs`).
-//! - `--thumbnail <file> <out.png> <size>` writes a frame of a video as a PNG, as a desktop
+//! - `--thumbnail <file> <out.png> <size> [percent]` writes a frame of a video as a PNG, as a desktop
 //!   thumbnailer would, for Arke's thumbnails where the desktop has no video thumbnailer
 //!   (`thumbnail.rs`).
 //!
@@ -63,16 +63,23 @@ fn linux() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("--details") if rest.len() == 1 => details::run(std::path::Path::new(&rest[0])),
-        Some("--thumbnail") if rest.len() == 3 => {
+        Some("--thumbnail") if (3..=4).contains(&rest.len()) => {
             let size = rest[2].to_str().and_then(|s| s.parse().ok()).unwrap_or(256);
+            let percent = rest
+                .get(3)
+                .and_then(|arg| arg.to_str())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(15);
             thumbnail::run(
                 std::path::Path::new(&rest[0]),
                 std::path::Path::new(&rest[1]),
                 size,
+                percent,
             )
         }
         _ => {
-            say("usage: arke-video-host [--details <file> | --thumbnail <file> <out.png> <size>]");
+            say("usage: arke-video-host [--details <file> | \
+                 --thumbnail <file> <out.png> <size> [percent]]");
             ExitCode::from(2)
         }
     }

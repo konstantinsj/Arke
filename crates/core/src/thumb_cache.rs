@@ -69,6 +69,8 @@ pub struct ThumbKey {
     pub size: u64,
     /// Longest side the thumbnail is decoded at.
     pub px: u32,
+    /// Video frame position in percent; `None` for thumbnails that are not video frames.
+    pub video_thumbnail_percent: Option<u8>,
 }
 
 impl ThumbKey {
@@ -84,6 +86,10 @@ impl ThumbKey {
         out.extend_from_slice(&nanos.to_le_bytes());
         out.extend_from_slice(&self.size.to_le_bytes());
         out.extend_from_slice(&self.px.to_le_bytes());
+        if let Some(percent) = self.video_thumbnail_percent {
+            out.extend_from_slice(b"video-frame-at");
+            out.push(percent);
+        }
         out
     }
 }
@@ -1174,6 +1180,7 @@ mod tests {
             modified: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
             size: 1234,
             px,
+            video_thumbnail_percent: None,
         }
     }
 

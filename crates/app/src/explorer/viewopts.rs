@@ -359,8 +359,17 @@ impl Explorer {
             .child(section_label(t!("view.layout")))
             .child(layouts)
             .children(size_block)
-            .children((mode == ViewMode::Photos).then(|| {
-                div().flex().justify_end().child(
+            .children(self.reset_photo_sizes_button(cx))
+            .child(div().my(theme::s_4()).h(px(1.)).bg(theme::line()))
+            .children(toggles)
+    }
+
+    fn reset_photo_sizes_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        (self.view_mode == ViewMode::Photos).then(|| {
+            div()
+                .flex()
+                .justify_end()
+                .child(
                     crate::components::Button::new(
                         "vo-reset-photo-sizes",
                         t!("photos.reset_sizes").into_owned(),
@@ -370,9 +379,8 @@ impl Explorer {
                         this.reset_photo_sizes(cx);
                     })),
                 )
-            }))
-            .child(div().my(theme::s_4()).h(px(1.)).bg(theme::line()))
-            .children(toggles)
+                .into_any_element()
+        })
     }
 
     /// Icons: label with the current size, and the slider between a small and a large grid glyph.

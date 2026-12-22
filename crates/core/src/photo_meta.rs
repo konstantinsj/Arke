@@ -89,6 +89,7 @@ pub fn load(
         modified,
         size,
         px: RECORD_PX,
+        video_thumbnail_percent: None,
     };
     // Only what the file itself says is kept: a size, or that its header isn't one this reads. A
     // read that failed (a file another program holds or an antivirus scan is going over, a share

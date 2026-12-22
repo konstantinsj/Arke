@@ -3,16 +3,19 @@
 //! preview programs (Integration). The page's own state here is those programs' command lines.
 
 use std::borrow::Cow;
+use std::rc::Rc;
 
-use gpui::{AnyElement, ClickEvent, Context, Entity, Focusable as _, Window, prelude::*};
+use gpui::{AnyElement, App, ClickEvent, Context, Entity, Focusable as _, Window, div, prelude::*};
 use rust_i18n::t;
 
 use super::rows::{
     card, choice, command_field, set, sub_row, sub_row_with, switch, text_button, two_controls,
 };
 use super::{Page, SettingsPanel};
+use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
 use crate::explorer::drop_policy::DragDefault;
+use crate::keynav::KeyStop as _;
 use crate::settings::{NavScope, Settings, SettingsStore};
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme;
@@ -99,6 +102,76 @@ pub(super) fn thumbnails(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyEl
         Some(t!("settings.show_thumbnails_desc")),
         thumbnail_controls(p.s, cx),
     )
+}
+
+/// Where video thumbnails take their frame from.
+pub(super) fn video_thumbnail_percent(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    let value = p.s.video_thumbnail_percent.min(95);
+    let slider = crate::slider::slider(
+        f32::from(value) / 95.,
+        Rc::clone(&p.panel.slider_drag),
+        Rc::new(|fraction: f32, _: &mut Window, cx: &mut App| {
+            let percent = ((fraction.clamp(0., 1.) * 19.).round() as u8) * 5;
+            set_video_thumbnail_percent(percent.min(95), cx);
+        }),
+    )
+    .w(theme::scaled_px(160.))
+    .max_w_full();
+    let label = t!("settings.video_thumbnail_percent");
+    let control = div()
+        .id("video-thumbnail-percent")
+        .debug_selector(|| "video-thumbnail-percent".to_owned())
+        .a11y(gpui::Role::Slider, label.clone().into_owned())
+        .when(crate::a11y::active(), |d| d.aria_value(format!("{value}%")))
+        .a11y_node(move |node| {
+            node.set_numeric_value(f64::from(value));
+            node.set_min_numeric_value(0.);
+            node.set_max_numeric_value(95.);
+            node.set_numeric_value_step(5.);
+        })
+        .key_stop()
+        .rounded(theme::r_8())
+        .on_key_down(move |event: &gpui::KeyDownEvent, _, cx| {
+            if event.keystroke.modifiers.modified() {
+                return;
+            }
+            let to = match event.keystroke.key.as_str() {
+                "left" | "down" => value.saturating_sub(5),
+                "right" | "up" => value.saturating_add(5).min(95),
+                "pagedown" => value.saturating_sub(20),
+                "pageup" => value.saturating_add(20).min(95),
+                "home" => 0,
+                "end" => 95,
+                _ => return,
+            };
+            cx.stop_propagation();
+            set_video_thumbnail_percent(to, cx);
+        })
+        .child(slider);
+    sub_row_with(
+        label,
+        None,
+        two_controls(
+            div()
+                .w(theme::scaled_px(40.))
+                .text_color(theme::text_muted())
+                .child(format!("{value}%")),
+            theme::s_8(),
+            control,
+        ),
+    )
+}
+
+fn set_video_thumbnail_percent(percent: u8, cx: &mut App) {
+    let percent = percent.min(95);
+    if SettingsStore::global(cx)
+        .read(cx)
+        .settings
+        .video_thumbnail_percent
+        != percent
+    {
+        set(cx, |settings| settings.video_thumbnail_percent = percent);
+    }
 }
 
 /// "Show thumbnails": the switch, with "Clear cache (size)" beside it while the cache holds
