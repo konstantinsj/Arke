@@ -8,9 +8,10 @@
 //! A picture fills its tile, corners rounded, on a faint wash that shows until its thumbnail is
 //! there. Hovering lays a light wash over it and shows its name in a small label; a selected
 //! picture takes the accent's ring and wash, the keyboard's item a thinner ring. Items that aren't
-//! pictures (folders, documents) are square tiles with their icon and name. Their marks (cloud
-//! state, shortcut arrow, dimming) are the other views' ([`Decoration`]), laid over the picture.
+//! Other items keep their icon and name; image-backed folders use DVD-case covers. Their marks
+//! (cloud state, shortcut arrow, dimming) are the other views' ([`Decoration`]), laid over the tile.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -211,6 +212,27 @@ impl Explorer {
         out
     }
 
+    /// Covers of the visible subfolders, requested once per path and folder mtime.
+    fn folder_covers(
+        &mut self,
+        entries: &[Entry],
+        shown: &[usize],
+        cx: &mut Context<Self>,
+    ) -> HashMap<usize, Option<Arc<RenderImage>>> {
+        let Some(dir) = self.current_path().map(Path::to_path_buf) else {
+            return HashMap::new();
+        };
+        let requests = shown.iter().filter_map(|&ix| {
+            let entry = entries.get(ix)?;
+            entry
+                .is_dir_like()
+                .then(|| (ix, dir.join(entry.name.as_ref()), entry.modified))
+        });
+        requests
+            .map(|(ix, path, modified)| (ix, self.folder_cover(path, modified, cx)))
+            .collect()
+    }
+
     /// The pictures `shown`, placed relative to the band at `top`; `ahead` are asked for too.
     fn photo_tiles(
         &mut self,
@@ -255,6 +277,7 @@ impl Explorer {
             .current_path()
             .map(Path::to_path_buf)
             .is_some_and(|dir| self.network_unread(&dir, cx));
+        let folder_covers = self.folder_covers(&entries, shown, cx);
         let now = Instant::now();
         let moves = self.photos.moves.borrow();
         let mut tiles = shown
@@ -295,7 +318,15 @@ impl Explorer {
                     px(displayed.w),
                 );
                 let tile = self
-                    .photo_tile(ix, entry, &decor, state, (icon, rename), scrub, cx)
+                    .photo_tile(
+                        ix,
+                        entry,
+                        &decor,
+                        state,
+                        (icon, rename, folder_covers.get(&ix).cloned().flatten()),
+                        scrub,
+                        cx,
+                    )
                     .left(px(displayed.x))
                     .top(px(displayed.y - top))
                     .w(px(displayed.w))
@@ -380,7 +411,7 @@ impl Explorer {
         entry: &Entry,
         decor: &Decoration,
         state: TileState,
-        (icon, rename): (Pixels, Option<Rename>),
+        (icon, rename, folder_cover): (Pixels, Option<Rename>, Option<Arc<RenderImage>>),
         scrub: super::decor::VideoScrub,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
@@ -388,34 +419,23 @@ impl Explorer {
         let radius = theme::r_photo();
         let scale = self.measured.ui_scale;
         let video_frame = scrub.frame_index;
-        // A picture fills the tile; an icon (no thumbnail, or a program's) sits in its middle.
         let picture = decor
             .video_frame(video_frame)
             .or_else(|| decor.picture())
             .filter(|image| is_picture(image, icon, scale));
         let pictured =
             picture.is_some() || awaits_picture(file_kind(entry) == FileKind::Image, state.unread);
-        let body: AnyElement = match picture {
-            Some(picture) => tile_picture(Arc::clone(picture), state.size)
-                .debug_selector(move || format!("photo-{ix}-picture"))
-                .rounded(radius)
-                .object_fit(if state.exact {
-                    ObjectFit::Cover
-                } else {
-                    ObjectFit::Contain
-                })
-                .map(|picture| decor.fade_hidden(picture))
-                .into_any_element(),
-            None if pictured && decor.picture().is_none() => div().into_any_element(),
-            None if decor.shows_own_icon() => {
-                let own = own_icon(state.size, icon);
-                icon_body(decor.visual(entry, own, icon, scale), name_room())
-            }
-            None => icon_body(decor.visual(entry, icon, icon, scale), theme::s_20()),
-        };
+        let body = photo_tile_body(
+            ix,
+            entry,
+            decor,
+            state,
+            (icon, scale),
+            (picture, pictured),
+            folder_cover,
+            &group,
+        );
         let arrow = picture.and_then(|_| decor.arrow_on_picture(icon));
-        // A picture's name shows when hovered (or always while it is renamed); anything else's
-        // under its icon.
         let caption = match rename {
             Some(rename) => Some(
                 div()
@@ -959,6 +979,103 @@ fn icon_body(icon: AnyElement, name: Pixels) -> AnyElement {
         .justify_center()
         .pb(name)
         .child(icon)
+        .into_any_element()
+}
+
+fn photo_tile_body(
+    ix: usize,
+    entry: &Entry,
+    decor: &Decoration,
+    state: TileState,
+    (icon, scale): (Pixels, f32),
+    (picture, pictured): (Option<&Arc<RenderImage>>, bool),
+    folder_cover: Option<Arc<RenderImage>>,
+    group: &SharedString,
+) -> AnyElement {
+    if let Some(cover) = folder_cover {
+        return dvd_cover_body(cover, state.size, group);
+    }
+    match picture {
+        Some(picture) => tile_picture(Arc::clone(picture), state.size)
+            .debug_selector(move || format!("photo-{ix}-picture"))
+            .rounded(theme::r_photo())
+            .object_fit(if state.exact {
+                ObjectFit::Cover
+            } else {
+                ObjectFit::Contain
+            })
+            .map(|picture| decor.fade_hidden(picture))
+            .into_any_element(),
+        None if pictured && decor.picture().is_none() => div().into_any_element(),
+        None if decor.shows_own_icon() => {
+            let own = own_icon(state.size, icon);
+            icon_body(decor.visual(entry, own, icon, scale), name_room())
+        }
+        None => icon_body(decor.visual(entry, icon, icon, scale), theme::s_20()),
+    }
+}
+
+/// A folder cover in the Photos wall: a portrait image framed as a DVD keep-case, above its name.
+fn dvd_cover_body(image: Arc<RenderImage>, (w, h): (f32, f32), group: &SharedString) -> AnyElement {
+    let name_room_height = f32::from(name_room());
+    let available_w = (w - f32::from(theme::s_8())).max(0.);
+    let available_h = (h - name_room_height - f32::from(theme::s_8())).max(0.);
+    let case_h = available_h.min(available_w * (7. / 5.));
+    let case_w = case_h * (5. / 7.);
+    let spine = theme::blend(theme::text(), theme::surface(), 0.72);
+    let lip = theme::blend(theme::surface(), theme::text(), 0.16);
+
+    div()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .pb(px(name_room_height))
+        .child(
+            div()
+                .debug_selector(|| "dvd-folder-cover".to_owned())
+                .relative()
+                .w(px(case_w))
+                .h(px(case_h))
+                .flex_none()
+                .overflow_hidden()
+                .rounded(theme::r_4())
+                .border_1()
+                .border_color(theme::line())
+                .bg(theme::surface())
+                .shadow(theme::elev_1())
+                .group_hover(group.clone(), |d| {
+                    d.border_color(theme::signal_line()).shadow(theme::elev_2())
+                })
+                .child(img(image).size_full().object_fit(ObjectFit::Cover))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(2.))
+                        .bg(spine),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(px(2.))
+                        .bottom_0()
+                        .w(px(1.))
+                        .bg(theme::blend(theme::surface(), theme::clear(), 0.5)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(3.))
+                        .bg(lip),
+                ),
+        )
         .into_any_element()
 }
 

@@ -21,15 +21,18 @@ mod meta;
 mod sizes;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use crate::motion::Slide;
 use arke_core::Entry;
 use arke_core::filetype::{FileKind, can_read_photo_header, file_kind, maybe_transport_stream};
-use gpui::{Bounds, Context, Pixels, Point, ScrollStrategy, SharedString, Window, point, px};
+use gpui::{
+    AppContext, Bounds, Context, Pixels, Point, RenderImage, ScrollStrategy, SharedString, Window,
+    point, px,
+};
 
 use super::{Explorer, IconSize, Step, ViewMode, ViewPhotos};
 use crate::theme;
@@ -88,6 +91,105 @@ pub(crate) struct PhotoWall {
     pub(super) hovered: Option<usize>,
     /// Bounds gliding to their new positions after a custom size change.
     pub(super) reflow: RefCell<PhotoReflow>,
+    /// Shallow image-only covers for folders in Photos, keyed by their path and modification time.
+    pub(super) folder_covers: RefCell<FolderCovers>,
+}
+
+#[derive(Default)]
+pub(super) struct FolderCovers {
+    images: HashMap<(std::path::PathBuf, Option<SystemTime>), Option<Arc<RenderImage>>>,
+    pending: HashSet<(std::path::PathBuf, Option<SystemTime>)>,
+}
+
+impl Explorer {
+    /// Finds and decodes a folder cover off the UI thread, once per path and folder mtime.
+    pub(super) fn folder_cover(
+        &mut self,
+        path: std::path::PathBuf,
+        modified: Option<SystemTime>,
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<RenderImage>> {
+        let key = (path.clone(), modified);
+        {
+            let mut covers = self.photos.folder_covers.borrow_mut();
+            if let Some(image) = covers.images.get(&key) {
+                return image.clone();
+            }
+            if !covers.pending.insert(key.clone()) {
+                return None;
+            }
+        }
+
+        let fs = Arc::clone(&self.services.fs);
+        let decoded = cx.background_spawn(async move { resolve_folder_cover(&*fs, &path) });
+        cx.spawn(async move |this, cx| {
+            let image = decoded
+                .await
+                .map(|rgba| Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])));
+            let _ = this.update(cx, |this, cx| {
+                let mut covers = this.photos.folder_covers.borrow_mut();
+                covers.pending.remove(&key);
+                covers.images.insert(key, image);
+                drop(covers);
+                cx.notify();
+            });
+        })
+        .detach();
+        None
+    }
+}
+
+fn resolve_folder_cover(
+    fs: &dyn arke_core::Fs,
+    folder: &std::path::Path,
+) -> Option<image::RgbaImage> {
+    let entries = fs.read_dir(folder).ok()?.filter_map(Result::ok);
+    let cover = select_folder_cover(entries)?;
+    let bytes = fs.read(&folder.join(&*cover.name), 64 * 1024 * 1024).ok()?;
+    let image = arke_core::thumbs::load_any_image(&bytes).ok()?;
+    Some(image.thumbnail(256, 384).into_rgba8())
+}
+
+fn select_folder_cover(entries: impl IntoIterator<Item = Entry>) -> Option<Entry> {
+    let mut images: Vec<Entry> = entries
+        .into_iter()
+        .filter(|entry| matches!(entry.kind, arke_core::EntryKind::File))
+        .filter(|entry| {
+            entry
+                .name
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| is_cover_extension(ext))
+        })
+        .collect();
+    images.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    images
+        .iter()
+        .filter_map(|entry| {
+            let stem = entry.name.rsplit_once('.').map(|(stem, _)| stem)?;
+            let rank = match stem.to_lowercase().as_str() {
+                "cover" => 0,
+                "poster" => 1,
+                "folder" => 2,
+                "front" => 3,
+                _ => return None,
+            };
+            Some((rank, entry))
+        })
+        .min_by_key(|(rank, entry)| (*rank, entry.name.to_lowercase()))
+        .map(|(_, entry)| entry.clone())
+        .or_else(|| images.into_iter().next())
+}
+
+fn is_cover_extension(extension: &str) -> bool {
+    matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "jpg" | "jpeg" | "png" | "webp"
+    )
 }
 
 /// Thumbnails' shapes (width over height) by name, and the folder they are of.
@@ -1325,5 +1427,40 @@ impl Explorer {
     #[cfg(test)]
     pub(crate) fn photo_headers_known_for_test(&self) -> usize {
         self.photos.headers.known_count()
+    }
+}
+
+#[cfg(test)]
+mod folder_cover_tests {
+    use arke_core::{Entry, EntryKind};
+
+    use super::select_folder_cover;
+
+    fn file(name: &str) -> Entry {
+        Entry::new(name, EntryKind::File, 0, None, 0)
+    }
+
+    #[test]
+    fn named_cover_images_take_priority_case_insensitively() {
+        let cover = select_folder_cover([
+            file("zebra.webp"),
+            file("POSTER.jpg"),
+            file("cover.PNG"),
+            file("movie.mp4"),
+        ]);
+        assert_eq!(
+            cover.map(|entry| entry.name.to_string()),
+            Some("cover.PNG".to_owned())
+        );
+    }
+
+    #[test]
+    fn first_alphabetical_image_is_used_and_videos_are_ignored() {
+        let cover = select_folder_cover([file("zebra.webp"), file("alpha.JPG"), file("movie.mp4")]);
+        assert_eq!(
+            cover.map(|entry| entry.name.to_string()),
+            Some("alpha.JPG".to_owned())
+        );
+        assert!(select_folder_cover([file("movie.mp4")]).is_none());
     }
 }
