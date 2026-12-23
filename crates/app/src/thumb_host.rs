@@ -18,11 +18,15 @@
 //! Transport is one JSON message per line over stdin/stdout; the picture comes back compressed
 //! ([`arke_core::thumb_cache::encode`]) as hex. Only Arke's background loader thread talks to it.
 
+#[cfg(not(test))]
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(test))]
+use std::time::SystemTime;
 use std::time::{Duration, Instant};
 
 use arke_core::media_info::MediaDetails;
@@ -208,8 +212,61 @@ fn make(
 use crate::platform::sys::make_cloud_thumbnail as make_cloud;
 
 #[cfg(not(test))]
+const VIDEO_FRAME_SIZE: u32 = 512;
+#[cfg(not(test))]
+const VIDEO_FRAME_CACHE_MAX: usize = 64;
+
+#[cfg(not(test))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct VideoFrameKey {
+    path: PathBuf,
+    modified: SystemTime,
+    percent: u8,
+}
+
+#[cfg(not(test))]
+static VIDEO_FRAMES: OnceLock<Mutex<HashMap<VideoFrameKey, Thumbnail>>> = OnceLock::new();
+
+#[cfg(not(test))]
 fn ffmpeg_video_thumbnail(path: &Path, max_side: u32, percent: u8) -> Option<Thumbnail> {
-    let duration = Command::new("ffprobe")
+    let percent = percent.min(95);
+    let key = std::fs::metadata(path)
+        .ok()
+        .and_then(|metadata| metadata.modified().ok())
+        .map(|modified| VideoFrameKey {
+            path: path.to_path_buf(),
+            modified,
+            percent,
+        });
+    let mut frames = VIDEO_FRAMES.get_or_init(Mutex::default).lock();
+    let frame = key
+        .as_ref()
+        .and_then(|key| frames.get(key))
+        .cloned()
+        .or_else(|| {
+            let frame = ffmpeg_video_frame(path, VIDEO_FRAME_SIZE, percent)?;
+            if let Some(key) = key {
+                frames
+                    .retain(|cached, _| cached.path != key.path || cached.modified == key.modified);
+                if frames.len() >= VIDEO_FRAME_CACHE_MAX {
+                    frames.clear();
+                }
+                frames.insert(key, frame.clone());
+            }
+            Some(frame)
+        })?;
+    fit_video_thumbnail(frame, max_side)
+}
+
+#[cfg(not(test))]
+fn ffmpeg_video_frame(path: &Path, max_side: u32, percent: u8) -> Option<Thumbnail> {
+    let mut ffprobe = Command::new("ffprobe");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        ffprobe.creation_flags(0x08000000);
+    }
+    let duration = ffprobe
         .stderr(Stdio::null())
         .args([
             "-v",
@@ -238,7 +295,13 @@ fn ffmpeg_video_thumbnail(path: &Path, max_side: u32, percent: u8) -> Option<Thu
         "scale={side}:{side}:force_original_aspect_ratio=decrease",
         side = max_side.clamp(16, 2048)
     );
-    let frame = Command::new("ffmpeg")
+    let mut ffmpeg = Command::new("ffmpeg");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        ffmpeg.creation_flags(0x08000000);
+    }
+    let frame = ffmpeg
         .stderr(Stdio::null())
         .args(["-v", "error", "-ss"])
         .arg(position.to_string())
@@ -254,6 +317,24 @@ fn ffmpeg_video_thumbnail(path: &Path, max_side: u32, percent: u8) -> Option<Thu
     }
     let image = image::load_from_memory(&frame.stdout).ok()?.to_rgba8();
     let (width, height) = image.dimensions();
+    Some(Thumbnail {
+        width,
+        height,
+        rgba: image.into_raw(),
+    })
+}
+
+fn fit_video_thumbnail(frame: Thumbnail, max_side: u32) -> Option<Thumbnail> {
+    let max_side = max_side.clamp(16, 2048);
+    let longest = frame.width.max(frame.height);
+    if longest <= max_side {
+        return Some(frame);
+    }
+    let width = (u64::from(frame.width) * u64::from(max_side) / u64::from(longest)).max(1) as u32;
+    let height = (u64::from(frame.height) * u64::from(max_side) / u64::from(longest)).max(1) as u32;
+    let image = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba)?;
+    let image =
+        image::imageops::resize(&image, width, height, image::imageops::FilterType::Lanczos3);
     Some(Thumbnail {
         width,
         height,
@@ -718,6 +799,20 @@ pub(crate) mod tests {
 
     fn ask_for(name: &str) -> Result<Option<Thumbnail>, HostError> {
         video_thumbnail(&PathBuf::from(format!(r"C:\clips\{name}")), 16)
+    }
+
+    #[test]
+    fn cached_video_frame_is_scaled_without_upscaling() {
+        let frame = Thumbnail {
+            width: 32,
+            height: 16,
+            rgba: vec![0; 32 * 16 * 4],
+        };
+        let smaller = fit_video_thumbnail(frame.clone(), 16).expect("scaled frame");
+        assert_eq!((smaller.width, smaller.height), (16, 8));
+
+        let larger = fit_video_thumbnail(frame, 1024).expect("cached frame");
+        assert_eq!((larger.width, larger.height), (32, 16));
     }
 
     fn host_pid() -> Option<u32> {

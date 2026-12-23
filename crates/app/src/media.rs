@@ -586,6 +586,10 @@ impl NetLane {
 /// icon size shouldn't ask the phone again.
 const DEVICE_PX: u32 = 384;
 
+/// Video frames use one cached source size; drawing at another size only rescales that image.
+#[cfg(windows)]
+const VIDEO_FRAME_PX: u32 = 512;
+
 /// The layout of the prints on a folder's icon ([`arke_core::folder_pictures`]), part of the key
 /// its picture is kept under in the thumbnail cache: raised when the layout changes, so a picture
 /// kept on disk by an older version isn't shown. 0 was #324's smaller prints; 1 the bigger ones
@@ -984,10 +988,25 @@ impl MediaKey {
                 MediaKind::Video if !is_clip(&self.path) => self.size | PROVIDER_PICTURE,
                 _ => self.size,
             },
-            px: self.px,
+            px: self.thumb_cache_px(),
             video_thumbnail_percent: (self.is_video_clip()
                 || self.kind == MediaKind::FolderPictures)
                 .then_some(self.video_thumbnail_percent),
+        }
+    }
+
+    fn thumb_cache_px(&self) -> u32 {
+        #[cfg(windows)]
+        {
+            if self.is_video_clip() {
+                VIDEO_FRAME_PX
+            } else {
+                self.px
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            self.px
         }
     }
 }
@@ -1621,7 +1640,7 @@ fn video_loader(
                 #[cfg(not(windows))]
                 let _turn = turn.as_ref().map(|turn| turn.lock());
                 shell
-                    .video_thumbnail_at(&key.path, key.px.max(1), key.video_thumbnail_percent)
+                    .video_thumbnail_at(&key.path, thumb_key.px.max(1), key.video_thumbnail_percent)
                     .unwrap_or_else(|_| {
                         unavailable = true;
                         None
@@ -3393,6 +3412,20 @@ mod shell_fallback_tests {
             assert_eq!(upper.video_thumbnail_percent, Some(95));
             assert_ne!(zero, middle);
             assert_ne!(middle, upper);
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn video_frame_cache_key_is_independent_of_requested_size() {
+            let entry = Entry::new("clip.mp4", EntryKind::File, 4096, None, 0);
+            let small =
+                MediaKey::sized(Path::new(r"C:\clips"), &entry, Some(128)).expect("video key");
+            let large =
+                MediaKey::sized(Path::new(r"C:\clips"), &entry, Some(384)).expect("video key");
+
+            assert_ne!(small, large);
+            assert_eq!(small.thumb_key(), large.thumb_key());
+            assert_eq!(small.thumb_key().px, 512);
         }
     }
 
