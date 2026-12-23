@@ -69,8 +69,12 @@ pub struct ThumbKey {
     pub size: u64,
     /// Longest side the thumbnail is decoded at.
     pub px: u32,
-    /// Video frame position in percent; `None` for thumbnails that are not video frames.
+    /// Rounded video frame position in percent, also used by folder-picture frames.
     pub video_thumbnail_percent: Option<u8>,
+    /// Full normalized percentage set used for video-frame thumbnails, empty otherwise.
+    pub video_thumbnail_percentages: Vec<u64>,
+    /// Exact percentage of this video frame, distinguishing positions that round to the same byte.
+    pub video_thumbnail_exact_percent: Option<u64>,
 }
 
 impl ThumbKey {
@@ -89,6 +93,16 @@ impl ThumbKey {
         if let Some(percent) = self.video_thumbnail_percent {
             out.extend_from_slice(b"video-frame-at");
             out.push(percent);
+        }
+        if let Some(percent) = self.video_thumbnail_exact_percent {
+            out.extend_from_slice(b"video-frame-at-exact");
+            out.extend_from_slice(&percent.to_le_bytes());
+        }
+        if !self.video_thumbnail_percentages.is_empty() {
+            out.extend_from_slice(b"video-frame-positions");
+            for percent in &self.video_thumbnail_percentages {
+                out.extend_from_slice(&percent.to_le_bytes());
+            }
         }
         out
     }
@@ -1181,6 +1195,8 @@ mod tests {
             size: 1234,
             px,
             video_thumbnail_percent: None,
+            video_thumbnail_percentages: Vec::new(),
+            video_thumbnail_exact_percent: None,
         }
     }
 

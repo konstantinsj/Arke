@@ -59,12 +59,6 @@ fn video_thumbnail_percent(value: Value) -> serde_json::Result<u8> {
     Ok(percent.min(95) as u8)
 }
 
-fn read_video_thumbnail_count(value: Value) -> serde_json::Result<u8> {
-    let count = u64::deserialize(value)
-        .map_err(|err| serde_json::Error::custom(format_args!("video_thumbnail_count: {err}")))?;
-    Ok(count.clamp(1, 5) as u8)
-}
-
 impl<'de> Deserialize<'de> for Settings {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         from_keys(Map::deserialize(deserializer)?).map_err(D::Error::custom)
@@ -77,7 +71,6 @@ macro_rules! settings {
     (
         plain: $($plain:ident)*;
         custom: $($custom:ident)*;
-        count: $($count:ident)*;
         lenient: $($lenient:ident)*;
         sections: $($sections:ident)*;
         keys: $($list:ident)*;
@@ -88,14 +81,13 @@ macro_rules! settings {
             let Settings {
                 version,
                 other,
-                $($plain,)* $($custom,)* $($count,)* $($lenient,)* $($sections,)* $($list,)*
+                $($plain,)* $($custom,)* $($lenient,)* $($sections,)* $($list,)*
             } = &mut settings;
             // New settings are of this version; a file without one is from before versions.
             *version = 0;
             plain(&mut keys, "version", version)?;
             $(plain(&mut keys, stringify!($plain), $plain)?;)*
             $(with(&mut keys, stringify!($custom), $custom, video_thumbnail_percent)?;)*
-            $(with(&mut keys, stringify!($count), $count, read_video_thumbnail_count)?;)*
             $(lenient(&mut keys, stringify!($lenient), $lenient)?;)*
             $(with(&mut keys, stringify!($sections), $sections, known_sections)?;)*
             $(with(&mut keys, stringify!($list), $list, string_list)?;)*
@@ -127,6 +119,7 @@ settings! {
         sidebar_peek sidebar_follow
         layout_tip_seen font background_image background_opacity ui_scale sidebar_width
         sidebar_split show_hidden show_extensions show_thumbnails network_thumbnails
+        video_thumbnail_percentages
         sort_descending default_icon_size remember_folder_views keep_running open_folders_in_arke
         win_e_opens_arke single_window swipe_nav fast_recycle fast_copy confirm_recycle
         warn_extension_change queue_same_drive verify_copies external_copy double_click_up
@@ -144,8 +137,6 @@ settings! {
         onboarding_done onboarding_offered;
     custom:
         video_thumbnail_percent;
-    count:
-        video_thumbnail_count;
     lenient:
         tab_layout tab_strip_place new_tab last_tab density search_default theme dark_shade accent
         tint material copy_path_style start_location sort_by folders default_view nav_scope
@@ -176,16 +167,21 @@ mod tests {
     }
 
     #[test]
-    fn video_thumbnail_count_defaults_and_clamps() {
+    fn video_thumbnail_percentages_default_and_parse_valid_entries() {
         let defaults: Settings = serde_json::from_str("{}").expect("default settings");
-        assert_eq!(defaults.video_thumbnail_count, 3);
-
-        let low: Settings =
-            serde_json::from_str(r#"{"video_thumbnail_count":0}"#).expect("count clamps low");
-        assert_eq!(low.video_thumbnail_count, 1);
-
-        let high: Settings =
-            serde_json::from_str(r#"{"video_thumbnail_count":255}"#).expect("count clamps high");
-        assert_eq!(high.video_thumbnail_count, 5);
+        assert_eq!(defaults.video_thumbnail_percentages, "3, 5, 10");
+        let replaced: Settings =
+            serde_json::from_str(r#"{"video_thumbnail_count":5}"#).expect("old setting ignored");
+        assert_eq!(replaced.video_thumbnail_percentages, "3, 5, 10");
+        assert!(!replaced.other.contains_key("video_thumbnail_count"));
+        assert_eq!(
+            super::super::parse_video_thumbnail_percentages(" 3.5, nope, 10, 100, -1, 20, 30, 40"),
+            [3.5, 10.0, 100.0, 20.0, 30.0]
+        );
+        assert_eq!(
+            super::super::parse_video_thumbnail_percentages("NaN, inf, -0.5, 100.1"),
+            [3.0, 5.0, 10.0]
+        );
+        assert_eq!(super::super::parse_video_thumbnail_percentages("0"), [0.0]);
     }
 }

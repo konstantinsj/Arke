@@ -458,7 +458,7 @@ impl Explorer {
                 self.photo_resize_handle(ix, Arc::clone(&entry.name), resize_scale, cx)
                     .into_any_element()
             });
-        Self::photo_tile_events(ix, Self::item_events(ix, place, cx), scrub, cx)
+        Self::photo_tile_events(ix, Self::item_events(ix, place, cx), cx)
             .debug_selector(move || format!("photo-{ix}"))
             .a11y_item(ix, state.selected, self.cursor == Some(ix), || {
                 self.item_a11y_label(entry)
@@ -471,6 +471,12 @@ impl Explorer {
             .bg(theme::wash())
             .map(|tile| decor.dress(tile))
             .child(body)
+            .children(super::decor::video_scrub_overlay(
+                scrub.hit_test,
+                px(state.size.0),
+                px(state.size.1),
+                cx,
+            ))
             .children(frame_indicator)
             .children(arrow)
             .child(selection_layer(state, radius, &group))
@@ -486,28 +492,10 @@ impl Explorer {
     fn photo_tile_events(
         ix: usize,
         tile: gpui::Stateful<gpui::Div>,
-        scrub: super::decor::VideoScrub,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let move_hover = scrub.hit_test.clone();
-        tile.on_mouse_move(
-            cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
-                if let Some((path, left, width, count)) = &move_hover {
-                    this.video_hover_moved(
-                        path,
-                        f32::from(event.position.x - *left),
-                        f32::from(*width),
-                        *count,
-                        cx,
-                    );
-                }
-            }),
-        )
-        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+        tile.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
             this.photo_hovered(ix, *hovered, cx);
-            if let Some((path, _, _, _)) = &scrub.hit_test {
-                this.video_hover_changed(path, *hovered, cx);
-            }
         }))
     }
 
@@ -633,7 +621,9 @@ impl Explorer {
         let allowed = self.media_ok(&dir, cx);
         let thumbnails = self.display.show_thumbnails;
         let video_percent = self.display.video_thumbnail_percent;
-        let video_count = self.display.video_thumbnail_count;
+        let video_percentages = crate::settings::parse_video_thumbnail_percentages(
+            &self.display.video_thumbnail_percentages,
+        );
         let scale = self.measured.ui_scale;
         let icon = tile_icon(laid.wall.col_w);
         let icon_px = icon_source_px(f32::from(icon), scale);
@@ -649,7 +639,7 @@ impl Explorer {
         // A shortcut to a picture shows the picture's thumbnail (#1660).
         let shortcuts = if allowed {
             let wanted = shown.iter().chain(ahead).map(|&ix| (ix, px_of(ix)));
-            self.shortcut_keys(&dir, entries, wanted, video_percent, video_count, cx)
+            self.shortcut_keys(&dir, entries, wanted, video_percent, &video_percentages, cx)
         } else {
             std::collections::HashMap::new()
         };
@@ -663,7 +653,7 @@ impl Explorer {
             };
             key.map(|k| {
                 k.with_video_thumbnail_percent(video_percent)
-                    .with_video_thumbnail_count(video_count)
+                    .with_video_thumbnail_percentages(&video_percentages)
                     .with_icon_sizes(icon_px, own_px(ix))
             })
         };

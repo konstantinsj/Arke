@@ -345,7 +345,7 @@ impl Explorer {
             }),
         };
         // While a marquee drawn from this row's blank space is under way, the row drags nothing.
-        Self::item_events_dragging(ix, place, self.row_drags(ix), None, cx)
+        Self::item_events_dragging(ix, place, self.row_drags(ix), cx)
             .debug_selector(move || format!("row-{ix}"))
             .group(group)
             .relative()
@@ -371,7 +371,6 @@ impl Explorer {
         is_cursor: bool,
         focused: bool,
         (drop_dir, program): (Option<(PathBuf, bool)>, Option<DropPlace>),
-        video_hover: Option<(PathBuf, Pixels, Pixels, usize)>,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         // A folder or program tile is highlighted itself; a file inside an expanded folder isn't.
@@ -381,7 +380,7 @@ impl Explorer {
                 DropPlace::folder(dir, Role::Tile, Self::drop_tab(cx)).look(look)
             })
         });
-        Self::item_events_dragging(ix, place, true, video_hover, cx)
+        Self::item_events_dragging(ix, place, true, cx)
             .rounded(theme::r_8())
             .border_1()
             .border_color(if is_cursor && focused {
@@ -399,10 +398,16 @@ impl Explorer {
         entry: &Entry,
         decor: &Decoration,
         tile: crate::theme::Tile,
-        frame: usize,
-        indicator: Option<Div>,
+        scrub: super::decor::VideoScrub,
         play: Option<AnyElement>,
+        cx: &mut Context<Self>,
     ) -> Div {
+        let frame_indicator = scrub
+            .hovered
+            .then(|| {
+                super::decor::video_frame_indicator(decor.video_frame_count(), scrub.frame_index)
+            })
+            .flatten();
         div()
             .debug_selector(move || format!("tile-visual-{ix}"))
             .relative()
@@ -416,9 +421,15 @@ impl Explorer {
                 tile.image,
                 tile.icon,
                 self.measured.ui_scale,
-                frame,
+                scrub.frame_index,
             ))
-            .children(indicator)
+            .children(super::decor::video_scrub_overlay(
+                scrub.hit_test,
+                tile.image,
+                tile.image,
+                cx,
+            ))
+            .children(frame_indicator)
             .children(play)
     }
 
@@ -434,7 +445,7 @@ impl Explorer {
         place: Option<DropPlace>,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        Self::item_events_dragging(ix, place, true, None, cx)
+        Self::item_events_dragging(ix, place, true, cx)
     }
 
     /// [`Self::item_events`], dragging the item on a press and move only if `drags`.
@@ -442,11 +453,9 @@ impl Explorer {
         ix: usize,
         place: Option<DropPlace>,
         drags: bool,
-        video_hover: Option<(PathBuf, Pixels, Pixels, usize)>,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let source = cx.entity().downgrade();
-        let move_hover = video_hover.clone();
         div()
             .id(ix)
             // Drag: the selected items (or just this one)
@@ -501,24 +510,10 @@ impl Explorer {
                 }
                 // Single-click mode: resting on the item selects it (#46).
                 this.on_row_pointer_move(ix, event, window, cx);
-                if let Some((path, left, width, count)) = &move_hover {
-                    this.video_hover_moved(
-                        path,
-                        f32::from(event.position.x - *left),
-                        f32::from(*width),
-                        *count,
-                        cx,
-                    );
-                }
             }))
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            .on_hover(cx.listener(move |this, hovered: &bool, _, _| {
                 if !*hovered {
                     this.on_row_pointer_left(ix);
-                    if let Some((path, _, _, _)) = &video_hover {
-                        this.video_hover_changed(path, false, cx);
-                    }
-                } else if let Some((path, _, _, _)) = &video_hover {
-                    this.video_hover_changed(path, true, cx);
                 }
             }))
             // Released on the item before the window-wide listener exists (a quick tap).
@@ -686,7 +681,9 @@ impl Explorer {
         let allowed = self.media_ok(&dir, cx);
         let thumb_px = (thumbnails && self.display.show_thumbnails).then(|| self.thumbnail_px());
         let video_percent = self.display.video_thumbnail_percent;
-        let video_count = self.display.video_thumbnail_count;
+        let video_percentages = crate::settings::parse_video_thumbnail_percentages(
+            &self.display.video_thumbnail_percentages,
+        );
         // A folder shows the pictures it holds (#324) in the icons view from medium icons up, with
         // thumbnails on, and only on local disks: it reads the folder, which a network share or a
         // cloud folder must not be made to do for every subfolder shown.
@@ -717,7 +714,7 @@ impl Explorer {
                 entries,
                 wanted_span.map(|ix| (ix, thumb_px)),
                 video_percent,
-                video_count,
+                &video_percentages,
                 cx,
             )
         } else {
@@ -737,7 +734,7 @@ impl Explorer {
                 };
                 key.map(|k| {
                     k.with_video_thumbnail_percent(video_percent)
-                        .with_video_thumbnail_count(video_count)
+                        .with_video_thumbnail_percentages(&video_percentages)
                         .with_icon_sizes(icon_px, own_px)
                 })
             })
@@ -774,7 +771,7 @@ impl Explorer {
         entries: &[Entry],
         wanted: impl Iterator<Item = (usize, Option<u32>)>,
         video_percent: u8,
-        video_count: u8,
+        video_percentages: &[f64],
         cx: &mut Context<Self>,
     ) -> std::collections::HashMap<usize, Option<MediaKey>> {
         let mut keys = std::collections::HashMap::new();
@@ -789,7 +786,7 @@ impl Explorer {
                     .update(cx, |media, cx| media.shown_key(path, entry, px, cx))
                     .map(|key| {
                         key.with_video_thumbnail_percent(video_percent)
-                            .with_video_thumbnail_count(video_count)
+                            .with_video_thumbnail_percentages(video_percentages)
                     });
                 keys.insert(ix, key);
                 continue;
@@ -809,7 +806,7 @@ impl Explorer {
                     ix,
                     Some(
                         key.with_video_thumbnail_percent(video_percent)
-                            .with_video_thumbnail_count(video_count),
+                            .with_video_thumbnail_percentages(video_percentages),
                     ),
                 );
             }
@@ -1055,10 +1052,6 @@ impl Explorer {
     }
 
     /// [`Self::render_tile_rows`] for rows that follow one another without a gap.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "assembles each grid tile's shared layout, image and overlays"
-    )]
     fn render_tile_run(
         &mut self,
         rows: &[Range<usize>],
@@ -1104,22 +1097,13 @@ impl Explorer {
                         let play = self.play_mark(entry, decor.picture(), tile);
                         let column = ix - row.start;
                         let offset = (f32::from(tile.w) + f32::from(gap)) * column as f32;
+                        let tile_left = grid_left + left + px(offset);
                         let scrub = self.video_scrub_for_tile(
                             entry,
                             &decor,
-                            grid_left + left + px(offset),
-                            tile.w,
+                            tile_left + (tile.w - tile.image) * 0.5,
+                            tile.image,
                         );
-                        let frame = scrub.frame_index;
-                        let frame_indicator = scrub
-                            .hovered
-                            .then(|| {
-                                super::decor::video_frame_indicator(
-                                    decor.video_frame_count(),
-                                    frame,
-                                )
-                            })
-                            .flatten();
                         let shown = decor.name_text();
                         let label = Self::tile_label(ix, entry, rename_input, shown, cx);
                         let corner = self.corner_marks(ix, entry, &decor);
@@ -1134,7 +1118,6 @@ impl Explorer {
                             is_cursor,
                             focused,
                             drops,
-                            scrub.hit_test,
                             cx,
                         )
                             .a11y_item(ix, is_selected, cursor == Some(ix), || {
@@ -1159,9 +1142,9 @@ impl Explorer {
                                 entry,
                                 &decor,
                                 tile,
-                                frame,
-                                frame_indicator,
+                                scrub,
                                 play,
+                                cx,
                             ))
                             .child(label)
                             // Last: GPUI paints in order, so they cover the thumbnail (#746).

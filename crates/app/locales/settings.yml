@@ -3077,22 +3077,38 @@ settings.video_thumbnail_percent:
   it: Posizione della miniatura video (%)
   pl: Pozycja miniatury wideo (%)
   uk: Позиція мініатюри відео (%)
-settings.video_thumbnail_count:
-  en: Video preview thumbnails
-  zh-TW: 影片預覽縮圖數量
-  zh-CN: 视频预览缩略图数量
-  de: Anzahl der Videovorschaubilder
-  es: Número de miniaturas de vista previa de vídeo
-  pt-BR: Quantidade de miniaturas de vídeo
-  ja: 動画プレビューのサムネイル数
-  ru: Количество кадров предпросмотра видео
-  fr: Nombre de vignettes d’aperçu vidéo
-  ko: 비디오 미리보기 썸네일 수
-  th: จำนวนภาพตัวอย่างวิดีโอ
-  vi: Số hình thu nhỏ xem trước video
-  it: Numero di miniature di anteprima video
-  pl: Liczba miniatur podglądu wideo
-  uk: Кількість мініатюр попереднього перегляду відео
+settings.video_thumbnail_percentages:
+  en: Video thumbnail positions (%)
+  zh-TW: 影片縮圖位置（%）
+  zh-CN: 视频缩略图位置（%）
+  de: Videovorschaubild-Positionen (%)
+  es: Posiciones de miniaturas de vídeo (%)
+  pt-BR: Posições das miniaturas de vídeo (%)
+  ja: 動画サムネイルの位置（%）
+  ru: Позиции миниатюр видео (%)
+  fr: Positions des miniatures vidéo (%)
+  ko: 비디오 썸네일 위치 (%)
+  th: ตำแหน่งภาพขนาดย่อของวิดีโอ (%)
+  vi: Vị trí hình thu nhỏ video (%)
+  it: Posizioni delle miniature video (%)
+  pl: Pozycje miniatur wideo (%)
+  uk: Позиції мініатюр відео (%)
+settings.video_thumbnail_percentages_desc:
+  en: "1 to 5 comma-separated percentages, e.g. 3, 5, 10"
+  zh-TW: "輸入 1 到 5 個以逗號分隔的百分比，例如 3, 5, 10"
+  zh-CN: "输入 1 到 5 个以逗号分隔的百分比，例如 3, 5, 10"
+  de: "1 bis 5 durch Kommas getrennte Prozentwerte, z. B. 3, 5, 10"
+  es: "De 1 a 5 porcentajes separados por comas, p. ej., 3, 5, 10"
+  pt-BR: "De 1 a 5 porcentagens separadas por vírgula, por exemplo, 3, 5, 10"
+  ja: "カンマ区切りで 1～5 個のパーセンテージを入力（例: 3, 5, 10）"
+  ru: "От 1 до 5 процентов через запятую, например 3, 5, 10"
+  fr: "1 à 5 pourcentages séparés par des virgules, par ex. 3, 5, 10"
+  ko: "쉼표로 구분된 백분율 1~5개(예: 3, 5, 10)"
+  th: "เปอร์เซ็นต์ 1 ถึง 5 ค่า คั่นด้วยจุลภาค เช่น 3, 5, 10"
+  vi: "1 đến 5 phần trăm được phân tách bằng dấu phẩy, ví dụ 3, 5, 10"
+  it: "Da 1 a 5 percentuali separate da virgole, ad es. 3, 5, 10"
+  pl: "Od 1 do 5 wartości procentowych oddzielonych przecinkami, np. 3, 5, 10"
+  uk: "Від 1 до 5 відсотків, розділених комами, наприклад 3, 5, 10"
 settings.clear_thumbnail_cache:
   en: "Clear cache (%{size})"
   zh-TW: "清除快取（%{size}）"

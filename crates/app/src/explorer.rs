@@ -1332,8 +1332,8 @@ pub(crate) struct DisplayPrefs {
     pub(crate) show_thumbnails: bool,
     /// Frame position for video thumbnails in percent.
     pub(crate) video_thumbnail_percent: u8,
-    /// Number of proportional frames extracted for each video thumbnail.
-    pub(crate) video_thumbnail_count: u8,
+    /// Configured frame positions for video thumbnails.
+    pub(crate) video_thumbnail_percentages: String,
     /// Read images and exe icons on network locations too (settings, off by default).
     pub(crate) network_thumbnails: bool,
     /// Names given to mapped drives and network places (settings), shown for their roots.
@@ -1363,7 +1363,7 @@ impl DisplayPrefs {
             group: settings.default_grouping(),
             show_thumbnails: settings.show_thumbnails,
             video_thumbnail_percent: settings.video_thumbnail_percent,
-            video_thumbnail_count: settings.video_thumbnail_count.clamp(1, 5),
+            video_thumbnail_percentages: settings.video_thumbnail_percentages.clone(),
             network_thumbnails: settings.network_thumbnails,
             place_names: settings.place_names.clone(),
             language: crate::settings::Language::System,
@@ -1816,11 +1816,10 @@ impl Explorer {
             self.display.status_chip = settings.status_chip;
             self.display.show_thumbnails = settings.show_thumbnails;
             self.display.video_thumbnail_percent = settings.video_thumbnail_percent;
-            let video_thumbnail_count = settings.video_thumbnail_count.clamp(1, 5);
-            if self.display.video_thumbnail_count != video_thumbnail_count {
+            if self.display.video_thumbnail_percentages != settings.video_thumbnail_percentages {
                 self.hovered_video = None;
             }
-            self.display.video_thumbnail_count = video_thumbnail_count;
+            self.display.video_thumbnail_percentages = settings.video_thumbnail_percentages.clone();
             self.display.network_thumbnails = settings.network_thumbnails;
             if self.display.place_names != settings.place_names {
                 self.display.place_names = settings.place_names.clone();

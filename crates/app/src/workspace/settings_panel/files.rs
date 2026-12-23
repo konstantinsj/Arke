@@ -174,72 +174,18 @@ fn set_video_thumbnail_percent(percent: u8, cx: &mut App) {
     }
 }
 
-/// How many frames a video thumbnail has for hover scrubbing.
-pub(super) fn video_thumbnail_count(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
-    let value = p.s.video_thumbnail_count.clamp(1, 5);
-    let slider = crate::slider::slider(
-        f32::from(value - 1) / 4.,
-        Rc::clone(&p.panel.slider_drag),
-        Rc::new(|fraction: f32, _: &mut Window, cx: &mut App| {
-            let count = (fraction.clamp(0., 1.) * 4.).round() as u8 + 1;
-            set_video_thumbnail_count(count, cx);
-        }),
-    )
-    .w(theme::scaled_px(160.))
-    .max_w_full();
-    let label = t!("settings.video_thumbnail_count");
-    let control = div()
-        .id("video-thumbnail-count")
-        .debug_selector(|| "video-thumbnail-count".to_owned())
-        .a11y(gpui::Role::Slider, label.clone().into_owned())
-        .when(crate::a11y::active(), |d| d.aria_value(value.to_string()))
-        .a11y_node(move |node| {
-            node.set_numeric_value(f64::from(value));
-            node.set_min_numeric_value(1.);
-            node.set_max_numeric_value(5.);
-            node.set_numeric_value_step(1.);
-        })
-        .key_stop()
-        .rounded(theme::r_8())
-        .on_key_down(move |event: &gpui::KeyDownEvent, _, cx| {
-            if event.keystroke.modifiers.modified() {
-                return;
-            }
-            let to = match event.keystroke.key.as_str() {
-                "left" | "down" => value.saturating_sub(1).max(1),
-                "right" | "up" => value.saturating_add(1).min(5),
-                "pagedown" | "home" => 1,
-                "pageup" | "end" => 5,
-                _ => return,
-            };
-            cx.stop_propagation();
-            set_video_thumbnail_count(to, cx);
-        })
-        .child(slider);
+/// Positions of the frames used for video thumbnails and hover scrubbing.
+pub(super) fn video_thumbnail_percentages(
+    p: &Page<'_>,
+    cx: &mut Context<SettingsPanel>,
+) -> AnyElement {
+    let input = &p.panel.video_thumbnail_percentages_input;
+    let focused = input.focus_handle(cx).is_focused(p.window);
     sub_row_with(
-        label,
-        None,
-        two_controls(
-            div()
-                .w(theme::scaled_px(40.))
-                .text_color(theme::text_muted())
-                .child(value.to_string()),
-            theme::s_8(),
-            control,
-        ),
+        t!("settings.video_thumbnail_percentages"),
+        Some(t!("settings.video_thumbnail_percentages_desc")),
+        command_field((input, focused)),
     )
-}
-
-fn set_video_thumbnail_count(count: u8, cx: &mut App) {
-    let count = count.clamp(1, 5);
-    if SettingsStore::global(cx)
-        .read(cx)
-        .settings
-        .video_thumbnail_count
-        != count
-    {
-        set(cx, |settings| settings.video_thumbnail_count = count);
-    }
 }
 
 /// "Show thumbnails": the switch, with "Clear cache (size)" beside it while the cache holds
@@ -484,6 +430,24 @@ pub(super) fn external_copy(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> An
 }
 
 impl SettingsPanel {
+    pub(super) fn on_video_thumbnail_percentages(
+        &mut self,
+        input: &Entity<TextInput>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = input.read(cx).committed_text();
+        set(cx, |settings| {
+            if settings.video_thumbnail_percentages != text {
+                settings.video_thumbnail_percentages = text;
+            }
+        });
+        if matches!(event, InputEvent::Confirm | InputEvent::Cancel) {
+            window.focus(&self.focus, cx);
+        }
+    }
+
     /// An external program's command line: saved as typed (it is only read when a copy starts or
     /// Space is pressed); Enter and Esc return to the page.
     pub(super) fn on_command_input(
@@ -509,13 +473,14 @@ impl SettingsPanel {
     /// The command lines and the download route follow the settings changed elsewhere (a
     /// reset, its undo, an import), while they don't have the keyboard.
     pub(super) fn sync_text_boxes(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let (copy, preview, switch, route) = {
+        let (copy, preview, switch, route, video_percentages) = {
             let s = &SettingsStore::global(cx).read(cx).settings;
             (
                 s.external_copy.clone(),
                 s.external_preview.clone(),
                 s.external_preview_switch.clone(),
                 s.update_route.clone(),
+                s.video_thumbnail_percentages.clone(),
             )
         };
         for (input, text) in [
@@ -523,6 +488,10 @@ impl SettingsPanel {
             (self.preview_input.clone(), preview),
             (self.switch_input.clone(), switch),
             (self.route_input.clone(), route),
+            (
+                self.video_thumbnail_percentages_input.clone(),
+                video_percentages,
+            ),
         ] {
             if input.focus_handle(cx).is_focused(window) {
                 continue;

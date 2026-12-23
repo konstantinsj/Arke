@@ -191,12 +191,13 @@ const BACKDROP_ACRYLIC: &str = "acrylic";
 /// Keys that are not fields but are read or written by code of their own, so they are never kept
 /// in [`Settings::other`] and written back: `backdrop` is written by [`downgrade_material`] only
 /// for Acrylic, and a kept one would bring Acrylic back after it was turned off (or be written
-/// twice); the old switches the migrations read are dropped on the next save, as before; the
-/// export marker belongs in backups only.
-const HANDLED_KEYS: [&str; 6] = [
+/// twice); replaced settings and old switches are dropped on the next save, as before; the export
+/// marker belongs in backups only.
+const HANDLED_KEYS: [&str; 7] = [
     BACKDROP_KEY,
     OLD_TAB_SWITCH,
     OLD_THIS_PC_COLLAPSED,
+    "video_thumbnail_count",
     // Read by `legacy_tools::migrate` (Windows only).
     "use_teracopy",
     "space_quicklook",
@@ -965,6 +966,25 @@ impl TableTime {
     }
 }
 
+/// Parses the configured positions, keeping at most five valid percentages.
+pub(crate) fn parse_video_thumbnail_percentages(value: &str) -> Vec<f64> {
+    let percentages: Vec<f64> =
+        value
+            .split(',')
+            .filter_map(|part| {
+                let percent = part.trim().parse::<f64>().ok()?;
+                (percent.is_finite() && (0.0..=100.0).contains(&percent))
+                    .then_some(if percent == 0.0 { 0.0 } else { percent })
+            })
+            .take(5)
+            .collect();
+    if percentages.is_empty() {
+        vec![3.0, 5.0, 10.0]
+    } else {
+        percentages
+    }
+}
+
 /// Every setting. Written by serde, read by `settings/read.rs`, which names each one.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[expect(
@@ -1133,8 +1153,8 @@ pub(crate) struct Settings {
     pub(crate) show_thumbnails: bool,
     /// Where video thumbnails take their frame from, in percent of the video's duration.
     pub(crate) video_thumbnail_percent: u8,
-    /// Number of frames extracted for video hover previews.
-    pub(crate) video_thumbnail_count: u8,
+    /// Video frame positions used for thumbnails and hover previews, as comma-separated percents.
+    pub(crate) video_thumbnail_percentages: String,
     /// Thumbnails on network locations too (shares and mapped drives; never SFTP, WebDAV, FTP or
     /// phones). Reads the files from the server, through the network lane (`media.rs`). On by
     /// default since settings version 4 ([`Settings::migrate_to_4`] switched it on once for older
@@ -1439,7 +1459,7 @@ impl Default for Settings {
             show_extensions: true,
             show_thumbnails: true,
             video_thumbnail_percent: 15,
-            video_thumbnail_count: 3,
+            video_thumbnail_percentages: "3, 5, 10".to_owned(),
             network_thumbnails: true,
             sort_by: SortBy::default(),
             sort_descending: false,

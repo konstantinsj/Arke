@@ -84,18 +84,12 @@ struct Request {
     kind: Kind,
     path: PathBuf,
     max_side: u32,
-    #[serde(default = "default_video_thumbnail_percent")]
-    video_thumbnail_percent: u8,
-    #[serde(default = "default_video_thumbnail_count")]
-    video_thumbnail_count: u8,
+    #[serde(default = "default_video_thumbnail_percentages")]
+    video_thumbnail_percentages: Vec<f64>,
 }
 
-fn default_video_thumbnail_percent() -> u8 {
-    15
-}
-
-fn default_video_thumbnail_count() -> u8 {
-    1
+fn default_video_thumbnail_percentages() -> Vec<f64> {
+    vec![3.0, 5.0, 10.0]
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -170,8 +164,7 @@ pub(crate) fn run() {
                 kind,
                 &request.path,
                 request.max_side,
-                request.video_thumbnail_percent,
-                request.video_thumbnail_count,
+                &request.video_thumbnail_percentages,
             ) {
                 Ok(frames) => {
                     let pictures: Vec<String> = frames
@@ -212,16 +205,10 @@ fn make(
     kind: Kind,
     path: &Path,
     max_side: u32,
-    video_thumbnail_percent: u8,
-    video_thumbnail_count: u8,
+    video_thumbnail_percentages: &[f64],
 ) -> Result<Vec<Thumbnail>, String> {
     match kind {
-        Kind::Video => match ffmpeg_video_frames(
-            path,
-            max_side,
-            video_thumbnail_count,
-            (video_thumbnail_count == 1).then_some(video_thumbnail_percent),
-        ) {
+        Kind::Video => match ffmpeg_video_frames(path, max_side, video_thumbnail_percentages) {
             Some(frames) if !frames.is_empty() => Ok(frames),
             _ => {
                 crate::platform::sys::make_video_thumbnail(path, max_side).map(|frame| vec![frame])
@@ -248,27 +235,36 @@ const VIDEO_FRAME_SIZE: u32 = 512;
 const VIDEO_FRAME_CACHE_MAX: usize = 12;
 
 #[cfg(not(test))]
+fn normalized_video_percentages(percentages: &[f64]) -> Vec<f64> {
+    let percentages: Vec<f64> = percentages
+        .iter()
+        .copied()
+        .filter(|percent| percent.is_finite() && (0.0..=100.0).contains(percent))
+        .map(|percent| if percent == 0.0 { 0.0 } else { percent })
+        .take(5)
+        .collect();
+    if percentages.is_empty() {
+        default_video_thumbnail_percentages()
+    } else {
+        percentages
+    }
+}
+
+#[cfg(not(test))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct VideoFrameKey {
     path: PathBuf,
     modified: Option<SystemTime>,
     size: Option<u64>,
-    count: u8,
-    percent: Option<u8>,
+    percentages: Vec<u64>,
 }
 
 #[cfg(not(test))]
 static VIDEO_FRAMES: OnceLock<Mutex<HashMap<VideoFrameKey, Vec<Thumbnail>>>> = OnceLock::new();
 
 #[cfg(not(test))]
-fn ffmpeg_video_frames(
-    path: &Path,
-    max_side: u32,
-    count: u8,
-    percent: Option<u8>,
-) -> Option<Vec<Thumbnail>> {
-    let count = count.clamp(1, 5);
-    let percent = percent.map(|percent| percent.min(95));
+fn ffmpeg_video_frames(path: &Path, max_side: u32, percentages: &[f64]) -> Option<Vec<Thumbnail>> {
+    let percentages = normalized_video_percentages(percentages);
     let metadata = std::fs::metadata(path).ok();
     let key = VideoFrameKey {
         path: path.to_path_buf(),
@@ -276,12 +272,14 @@ fn ffmpeg_video_frames(
             .as_ref()
             .and_then(|metadata| metadata.modified().ok()),
         size: metadata.map(|metadata| metadata.len()),
-        count,
-        percent,
+        percentages: percentages
+            .iter()
+            .map(|percent| percent.to_bits())
+            .collect(),
     };
     let mut frames = VIDEO_FRAMES.get_or_init(Mutex::default).lock();
     let source = frames.get(&key).cloned().or_else(|| {
-        let extracted = ffmpeg_video_frames_at_base(path, count, percent)?;
+        let extracted = ffmpeg_video_frames_at_base(path, &percentages)?;
         frames.retain(|cached, _| {
             cached.path != key.path || (cached.modified == key.modified && cached.size == key.size)
         });
@@ -298,11 +296,7 @@ fn ffmpeg_video_frames(
 }
 
 #[cfg(not(test))]
-fn ffmpeg_video_frames_at_base(
-    path: &Path,
-    count: u8,
-    percent: Option<u8>,
-) -> Option<Vec<Thumbnail>> {
+fn ffmpeg_video_frames_at_base(path: &Path, percentages: &[f64]) -> Option<Vec<Thumbnail>> {
     let mut ffprobe = Command::new("ffprobe");
     #[cfg(windows)]
     {
@@ -332,15 +326,13 @@ fn ffmpeg_video_frames_at_base(
         })
         .filter(|duration| duration.is_finite() && *duration > 0.);
     let Some(duration) = duration else {
-        return ffmpeg_video_frame_at(path, VIDEO_FRAME_SIZE, None).map(|frame| vec![frame]);
+        return ffmpeg_video_frame_at(path, VIDEO_FRAME_SIZE, Some(0.0)).map(|frame| vec![frame]);
     };
-    let positions = (0..count).map(|index| {
-        percent.map_or_else(
-            || crate::media::proportional_video_position(duration, count, index),
-            |percent| duration * f64::from(percent) / 100.,
-        )
-    });
-    let mut frames = Vec::with_capacity(usize::from(count));
+    let latest = (duration - 0.1).max(0.0);
+    let positions = percentages
+        .iter()
+        .map(|percent| (duration * (percent / 100.0)).min(latest));
+    let mut frames = Vec::with_capacity(percentages.len());
     for position in positions {
         let Some(frame) = ffmpeg_video_frame_at(path, VIDEO_FRAME_SIZE, Some(position)) else {
             return ffmpeg_video_frame_at(path, VIDEO_FRAME_SIZE, None).map(|frame| vec![frame]);
@@ -414,7 +406,7 @@ fn make_cloud(path: &Path, max_side: u32, _cached_only: bool) -> CloudThumb {
         .map_or_default(|n| n.to_string_lossy().into_owned());
     let pending = name.starts_with("later");
     let side = if pending { max_side / 2 } else { max_side };
-    match make(Kind::Cloud, path, side, 15, 1) {
+    match make(Kind::Cloud, path, side, &[15.0]) {
         Ok(pictures) => CloudThumb {
             picture: pictures.into_iter().next(),
             pending,
@@ -454,8 +446,7 @@ fn make(
     _kind: Kind,
     path: &Path,
     max_side: u32,
-    _video_thumbnail_percent: u8,
-    _video_thumbnail_count: u8,
+    _video_thumbnail_percentages: &[f64],
 ) -> Result<Vec<Thumbnail>, String> {
     let name = path
         .file_name()
@@ -539,7 +530,7 @@ pub(crate) fn video_thumbnail_at(
         Kind::Video,
         path,
         max_side,
-        percent.min(95),
+        percent.min(100),
     )
 }
 
@@ -547,13 +538,13 @@ pub(crate) fn video_thumbnail_at(
 pub(crate) fn video_thumbnails(
     path: &Path,
     max_side: u32,
-    count: u8,
+    percentages: &[f64],
 ) -> Result<Option<Vec<Thumbnail>>, HostError> {
     ask_frames(
         &mut STATE.get_or_init(Mutex::default).lock(),
         path,
         max_side,
-        count.clamp(1, 5),
+        percentages,
     )
 }
 
@@ -638,7 +629,13 @@ fn ask_at(
     max_side: u32,
     video_thumbnail_percent: u8,
 ) -> Result<Option<Thumbnail>, HostError> {
-    let reply = exchange_at(state, kind, path, max_side, video_thumbnail_percent, 1)?;
+    let reply = exchange_at(
+        state,
+        kind,
+        path,
+        max_side,
+        &[f64::from(video_thumbnail_percent)],
+    )?;
     let why = reply.as_ref().and_then(|r| r.why.clone());
     if reply.as_ref().is_some_and(|r| r.pdf_missing) {
         note_pdf_missing();
@@ -673,9 +670,9 @@ fn ask_frames(
     state: &mut State,
     path: &Path,
     max_side: u32,
-    count: u8,
+    percentages: &[f64],
 ) -> Result<Option<Vec<Thumbnail>>, HostError> {
-    let reply = exchange_at(state, Kind::Video, path, max_side, 50, count)?;
+    let reply = exchange_at(state, Kind::Video, path, max_side, percentages)?;
     let why = reply.as_ref().and_then(|reply| reply.why.clone());
     let Some(reply) = reply else {
         note_gave_up(Kind::Video, path, None);
@@ -762,7 +759,7 @@ fn exchange(
     path: &Path,
     max_side: u32,
 ) -> Result<Option<Reply>, HostError> {
-    exchange_at(state, kind, path, max_side, 15, 1)
+    exchange_at(state, kind, path, max_side, &[15.0])
 }
 
 fn exchange_at(
@@ -770,10 +767,9 @@ fn exchange_at(
     kind: Kind,
     path: &Path,
     max_side: u32,
-    video_thumbnail_percent: u8,
-    video_thumbnail_count: u8,
+    video_thumbnail_percentages: &[f64],
 ) -> Result<Option<Reply>, HostError> {
-    let timeout = if matches!(kind, Kind::Video) && video_thumbnail_count > 1 {
+    let timeout = if matches!(kind, Kind::Video) && video_thumbnail_percentages.len() > 1 {
         VIDEO_FRAMES_TIMEOUT
     } else {
         TIMEOUT
@@ -805,8 +801,7 @@ fn exchange_at(
             kind,
             path: path.to_path_buf(),
             max_side,
-            video_thumbnail_percent,
-            video_thumbnail_count,
+            video_thumbnail_percentages: video_thumbnail_percentages.to_vec(),
         })
         .map_err(|e| HostError::Unavailable(e.to_string()))?;
         let Some(host) = state.host.as_mut() else {

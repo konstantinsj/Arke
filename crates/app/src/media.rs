@@ -206,8 +206,8 @@ pub(crate) struct MediaKey {
     px: u32,
     /// Requested frame position for video files; unused for other media.
     video_thumbnail_percent: u8,
-    /// Number of proportional frames requested for video clips.
-    video_thumbnail_count: u8,
+    /// Normalized frame positions requested for video clips, stored as f64 bit patterns.
+    video_thumbnail_percentages: Vec<u64>,
 }
 
 /// Per extension: whether the registered icon is the file itself (so no type icon exists), as
@@ -704,7 +704,7 @@ impl MediaKey {
                 kind: MediaKind::Thumbnail,
                 px,
                 video_thumbnail_percent: 15,
-                video_thumbnail_count: 1,
+                video_thumbnail_percentages: Vec::new(),
             });
         }
         // A type the theme has no icon for but Windows has a thumbnail provider for (a macro
@@ -724,7 +724,7 @@ impl MediaKey {
                 kind: MediaKind::Video,
                 px,
                 video_thumbnail_percent: 15,
-                video_thumbnail_count: 1,
+                video_thumbnail_percentages: Vec::new(),
             });
         }
         if wants_type_icon(entry)
@@ -740,7 +740,7 @@ impl MediaKey {
                 kind: MediaKind::SystemIcon,
                 px: 0,
                 video_thumbnail_percent: 15,
-                video_thumbnail_count: 1,
+                video_thumbnail_percentages: Vec::new(),
             });
         }
         if let Some(key) = Self::type_icon(entry) {
@@ -782,7 +782,7 @@ impl MediaKey {
             kind,
             px,
             video_thumbnail_percent: 15,
-            video_thumbnail_count: 1,
+            video_thumbnail_percentages: Vec::new(),
         })
     }
 
@@ -803,7 +803,7 @@ impl MediaKey {
                     kind: MediaKind::Device,
                     px: DEVICE_PX,
                     video_thumbnail_percent: 15,
-                    video_thumbnail_count: 1,
+                    video_thumbnail_percentages: Vec::new(),
                 });
             }
         }
@@ -824,7 +824,7 @@ impl MediaKey {
                 kind: MediaKind::FolderIcon,
                 px: 0,
                 video_thumbnail_percent: 15,
-                video_thumbnail_count: 1,
+                video_thumbnail_percentages: Vec::new(),
             })
     }
 
@@ -859,7 +859,7 @@ impl MediaKey {
             kind: MediaKind::FolderPictures,
             px,
             video_thumbnail_percent: video_thumbnail_percent.min(95),
-            video_thumbnail_count: 1,
+            video_thumbnail_percentages: Vec::new(),
         })
     }
 
@@ -873,7 +873,7 @@ impl MediaKey {
             kind: MediaKind::FolderIcon,
             px,
             video_thumbnail_percent: 15,
-            video_thumbnail_count: 1,
+            video_thumbnail_percentages: Vec::new(),
         }
     }
 
@@ -895,7 +895,7 @@ impl MediaKey {
             kind,
             px,
             video_thumbnail_percent: 15,
-            video_thumbnail_count: 1,
+            video_thumbnail_percentages: Vec::new(),
         }
     }
 
@@ -940,26 +940,38 @@ impl MediaKey {
 
     /// Uses the selected frame position for a video clip, leaving other provider thumbnails alone.
     pub(crate) fn with_video_thumbnail_percent(mut self, percent: u8) -> Self {
-        if self.is_video_clip() {
-            self.video_thumbnail_count = 1;
-            self.video_thumbnail_percent = percent.min(95);
-        } else if self.kind == MediaKind::FolderPictures {
+        if self.is_video_clip() || self.kind == MediaKind::FolderPictures {
             self.video_thumbnail_percent = percent.min(95);
         }
         self
     }
 
-    /// Uses the first proportional frame's position to distinguish this clip's requested frame set.
-    pub(crate) fn with_video_thumbnail_count(mut self, count: u8) -> Self {
+    /// Uses the normalized frame positions for a clip's preview and cache key.
+    pub(crate) fn with_video_thumbnail_percentages(mut self, percentages: &[f64]) -> Self {
         if self.is_video_clip() {
-            self.video_thumbnail_count = count.clamp(1, 5);
-            self.video_thumbnail_percent = video_frame_percent(self.video_thumbnail_count, 0);
+            self.video_thumbnail_percentages = percentages
+                .iter()
+                .map(|percent| {
+                    let percent = if *percent == 0.0 { 0.0 } else { *percent };
+                    percent.to_bits()
+                })
+                .collect();
+            if let Some(first) = percentages.first() {
+                self.video_thumbnail_percent = first.round().clamp(0.0, 100.0) as u8;
+            }
         }
         self
     }
 
-    fn video_thumbnail_count(&self) -> u8 {
-        self.video_thumbnail_count.clamp(1, 5)
+    fn video_thumbnail_percentages(&self) -> Vec<f64> {
+        if self.video_thumbnail_percentages.is_empty() {
+            vec![3.0, 5.0, 10.0]
+        } else {
+            self.video_thumbnail_percentages
+                .iter()
+                .map(|percent| f64::from_bits(*percent))
+                .collect()
+        }
     }
 
     pub(crate) fn is_video_clip(&self) -> bool {
@@ -1021,12 +1033,22 @@ impl MediaKey {
             video_thumbnail_percent: (self.is_video_clip()
                 || self.kind == MediaKind::FolderPictures)
                 .then_some(self.video_thumbnail_percent),
+            video_thumbnail_percentages: if self.is_video_clip() {
+                self.video_thumbnail_percentages()
+                    .iter()
+                    .map(|percent| percent.to_bits())
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            video_thumbnail_exact_percent: None,
         }
     }
 
-    fn thumb_key_at_video_percent(&self, percent: u8) -> ThumbKey {
+    fn thumb_key_at_video_percent(&self, percent: f64) -> ThumbKey {
         let mut key = self.thumb_key();
-        key.video_thumbnail_percent = Some(percent);
+        key.video_thumbnail_percent = Some(frame_cache_percent(percent));
+        key.video_thumbnail_exact_percent = Some(percent.to_bits());
         key
     }
 
@@ -1046,13 +1068,11 @@ impl MediaKey {
     }
 }
 
-fn video_frame_percent(count: u8, index: usize) -> u8 {
-    proportional_video_position(100., count, index as u8).round() as u8
-}
-
-pub(crate) fn proportional_video_position(total: f64, count: u8, index: u8) -> f64 {
-    let count = count.clamp(1, 5);
-    total * f64::from(index.min(count - 1) + 1) / f64::from(count + 1)
+fn frame_cache_percent(percent: f64) -> u8 {
+    #[expect(clippy::cast_possible_truncation, reason = "clamped to the u8 range")]
+    {
+        percent.round().clamp(0.0, 100.0) as u8
+    }
 }
 
 pub(crate) fn video_frame_index(rel_x: f32, width: f32, count: usize) -> usize {
@@ -1337,6 +1357,8 @@ fn folder_pictures(
             size: entry.size,
             px,
             video_thumbnail_percent: is_video.then_some(video_thumbnail_percent),
+            video_thumbnail_percentages: Vec::new(),
+            video_thumbnail_exact_percent: None,
         };
         let photo = thumb_cache().load(&key, || {
             if is_video {
@@ -1748,17 +1770,15 @@ fn load_clip_frames(
     #[cfg(not(windows))] turns: &DiskTurns,
     failed: &Mutex<HashSet<ThumbKey>>,
 ) -> Result<Vec<Thumbnail>, ()> {
-    #[cfg(windows)]
-    let _ = shell;
     let thumb_key = key.thumb_key();
-    let count = key.video_thumbnail_count();
-    let cached_frames: Vec<Thumbnail> = (0..count)
-        .filter_map(|index| {
-            let percent = video_frame_percent(count, index.into());
-            thumb_cache().load(&key.thumb_key_at_video_percent(percent), || None)
+    let percentages = key.video_thumbnail_percentages();
+    let cached_frames: Vec<Thumbnail> = percentages
+        .iter()
+        .filter_map(|percent| {
+            thumb_cache().load(&key.thumb_key_at_video_percent(*percent), || None)
         })
         .collect();
-    if cached_frames.len() == usize::from(count) {
+    if cached_frames.len() == percentages.len() {
         return Ok(cached_frames);
     }
     #[cfg(not(windows))]
@@ -1766,16 +1786,28 @@ fn load_clip_frames(
     #[cfg(not(windows))]
     let _turn = turn.as_ref().map(|turn| turn.lock());
     #[cfg(windows)]
-    let made =
-        crate::thumb_host::video_thumbnails(&key.path, thumb_key.px.max(1), count).map_err(|_| ());
+    let made = {
+        let _ = shell;
+        crate::thumb_host::video_thumbnails(&key.path, thumb_key.px.max(1), &percentages).map_err(
+            |error| {
+                log::info!(
+                    "video thumbnail unavailable for {}: {error}",
+                    key.path.display()
+                );
+            },
+        )
+    };
     #[cfg(not(windows))]
     let made = {
         let mut frames = Vec::new();
         let mut unavailable = false;
         let mut incomplete = false;
-        for index in 0..count {
-            let percent = video_frame_percent(count, index.into());
-            match shell.video_thumbnail_at(&key.path, thumb_key.px.max(1), percent) {
+        for percent in &percentages {
+            match shell.video_thumbnail_at(
+                &key.path,
+                thumb_key.px.max(1),
+                frame_cache_percent(*percent),
+            ) {
                 Ok(Some(frame)) => frames.push(frame),
                 Ok(None) => {
                     incomplete = true;
@@ -1792,7 +1824,7 @@ fn load_clip_frames(
                 }
             }
         }
-        if incomplete && count > 1 {
+        if incomplete && percentages.len() > 1 {
             match shell.video_thumbnail_at(&key.path, thumb_key.px.max(1), 50) {
                 Ok(Some(frame)) => Ok(Some(vec![frame])),
                 Ok(None) if unavailable => Err(()),
@@ -1826,9 +1858,8 @@ fn load_clip_frames(
         failed.lock().insert(thumb_key);
         remember_no_preview(key);
     }
-    for (index, frame) in frames.iter().enumerate() {
-        let percent = video_frame_percent(count, index);
-        let frame_key = key.thumb_key_at_video_percent(percent);
+    for (percent, frame) in percentages.iter().zip(&frames) {
+        let frame_key = key.thumb_key_at_video_percent(*percent);
         let _ = thumb_cache().load(&frame_key, || Some(frame.clone()));
     }
     Ok(frames)
@@ -3199,7 +3230,7 @@ mod icon_fit_tests {
             kind,
             px: 0,
             video_thumbnail_percent: 15,
-            video_thumbnail_count: 1,
+            video_thumbnail_percentages: Vec::new(),
         };
         assert_eq!(key(MediaKind::SystemIcon).with_icon_px(20).px, 20);
         assert_eq!(key(MediaKind::Thumbnail).with_icon_px(20).px, 0);
@@ -3365,7 +3396,7 @@ mod network_lane_tests {
             kind,
             px: 256,
             video_thumbnail_percent: 15,
-            video_thumbnail_count: 1,
+            video_thumbnail_percentages: Vec::new(),
         }
     }
 
@@ -3459,10 +3490,7 @@ mod svg_thumbnail_tests {
 
 #[cfg(test)]
 mod preview_tests {
-    use super::{
-        MediaKey, MediaKind, proportional_video_position, video_frame_index, video_frame_percent,
-        with_previews,
-    };
+    use super::{MediaKey, MediaKind, video_frame_index, with_previews};
     use arke_core::{Entry, EntryKind};
     use std::path::Path;
 
@@ -3476,25 +3504,22 @@ mod preview_tests {
     const PHOTO: u64 = 7_000_000;
 
     #[test]
-    fn proportional_frame_positions_and_hover_indices() {
-        assert_eq!(
-            (0..3)
-                .map(|index| video_frame_percent(3, index))
-                .collect::<Vec<_>>(),
-            [25, 50, 75]
+    fn configured_frame_positions_and_hover_indices() {
+        let defaults = key("a.mp4", 100, 192);
+        assert_eq!(defaults.video_thumbnail_percentages(), [3.0, 5.0, 10.0]);
+        let custom = defaults
+            .clone()
+            .with_video_thumbnail_percentages(&[3.0, 5.5, 10.0]);
+        assert_eq!(custom.video_thumbnail_percentages(), [3.0, 5.5, 10.0]);
+        assert_ne!(defaults.thumb_key(), custom.thumb_key());
+        assert_ne!(
+            custom.thumb_key_at_video_percent(3.2),
+            custom.thumb_key_at_video_percent(3.4)
         );
-        assert_eq!(video_frame_percent(1, 0), 50);
         assert_eq!(video_frame_index(0., 100., 3), 0);
         assert_eq!(video_frame_index(34., 100., 3), 1);
         assert_eq!(video_frame_index(100., 100., 3), 2);
         assert_eq!(video_frame_index(0., 0., 3), 0);
-        assert_eq!(
-            (0..3)
-                .map(|index| proportional_video_position(120., 3, index))
-                .collect::<Vec<_>>(),
-            [30., 60., 90.]
-        );
-        assert_eq!(proportional_video_position(120., 1, 0), 60.);
     }
 
     /// Only a big JPEG's thumbnail bigger than its EXIF preview has the preview stand in; at the

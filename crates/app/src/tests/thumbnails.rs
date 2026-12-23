@@ -1622,6 +1622,8 @@ fn a_cached_thumbnail_on_a_share_does_not_wait_for_its_turn(cx: &mut TestAppCont
         size: bytes.len() as u64,
         px,
         video_thumbnail_percent: None,
+        video_thumbnail_percentages: Vec::new(),
+        video_thumbnail_exact_percent: None,
     };
     crate::media::thumb_cache().load(&key, || {
         Some(arke_core::thumbs::Thumbnail {
@@ -1816,6 +1818,8 @@ fn folders_show_the_pictures_they_hold(cx: &mut TestAppContext) {
             size: 100,
             px,
             video_thumbnail_percent: None,
+            video_thumbnail_percentages: Vec::new(),
+            video_thumbnail_exact_percent: None,
         };
         crate::media::thumb_cache().in_memory(&key).is_some()
     };

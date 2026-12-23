@@ -10,6 +10,7 @@
 //! One is made for every item drawn, in every frame: it only puts together what is known, and
 //! reads and asks nothing.
 
+use std::hash::{Hash as _, Hasher as _};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -341,6 +342,37 @@ impl Explorer {
             tip: cut_off.then(|| whole_name(entry)),
         }
     }
+}
+
+pub(super) fn video_scrub_overlay(
+    hit_test: Option<(PathBuf, Pixels, Pixels, usize)>,
+    thumb_width: Pixels,
+    thumb_height: Pixels,
+    cx: &mut Context<Explorer>,
+) -> Option<gpui::Stateful<Div>> {
+    let (path, left, _, count) = hit_test?;
+    let width = f32::from(thumb_width);
+    let move_path = path.clone();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut hasher);
+    Some(
+        div()
+            .id(("video-scrub", hasher.finish()))
+            .absolute()
+            .top_0()
+            .left_0()
+            .w(thumb_width)
+            .h(thumb_height * 0.5)
+            .on_mouse_move(
+                cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                    let rel_x = f32::from(event.position.x - left);
+                    this.video_hover_moved(&move_path, rel_x, width, count, cx);
+                }),
+            )
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                this.video_hover_changed(&path, *hovered, cx);
+            })),
+    )
 }
 
 pub(super) fn video_frame_indicator(count: usize, active: usize) -> Option<Div> {

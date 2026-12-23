@@ -745,13 +745,13 @@ pub(super) static ROWS: &[Row] = &[
     })),
     Row::new(
         (P::Browsing, G::Shown, 57),
-        "video-thumbnail-count",
-        "settings.video_thumbnail_count",
-        files::video_thumbnail_count,
+        "video-thumbnail-percentages",
+        "settings.video_thumbnail_percentages",
+        files::video_thumbnail_percentages,
     )
     .sub()
-    .holds(plain!(video_thumbnail_count, |s| {
-        Cow::Owned(s.video_thumbnail_count.to_string())
+    .holds(plain!(video_thumbnail_percentages, |s| {
+        Cow::Owned(s.video_thumbnail_percentages.clone())
     })),
     Row::new(
         (P::Browsing, G::Shown, 60),
