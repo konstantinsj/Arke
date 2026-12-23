@@ -21,9 +21,10 @@ use std::time::Instant;
 use arke_core::Entry;
 use arke_core::filetype::{FileKind, file_kind, maybe_transport_stream};
 use gpui::{
-    AnyElement, ClickEvent, Context, MouseButton, MouseDownEvent, ObjectFit, Pixels, RenderImage,
-    SharedString, Window, anchored, deferred, div, img, linear_color_stop, linear_gradient, point,
-    prelude::*, px, svg, uniform_list,
+    AnimationExt, AnyElement, ClickEvent, Context, InteractiveElement, MouseButton, MouseDownEvent,
+    ObjectFit, Pixels, RenderImage, SharedString, SpringAnimation, SpringConfig, Window, anchored,
+    deferred, div, img, linear_color_stop, linear_gradient, point, prelude::*, px, svg,
+    uniform_list,
 };
 use rust_i18n::t;
 
@@ -295,6 +296,7 @@ impl Explorer {
                     exact: laid.exact.get(ix).copied().unwrap_or(false),
                     size: (cell.w, cell.h),
                     unread,
+                    pan_folder_cover: self.photos.folder_cover_pan.get() == Some(ix),
                     video: file_kind(entry) == FileKind::Video
                         || maybe_transport_stream(entry)
                         || video_items.get(k).copied().unwrap_or(false),
@@ -425,16 +427,21 @@ impl Explorer {
             .filter(|image| is_picture(image, icon, scale));
         let pictured =
             picture.is_some() || awaits_picture(file_kind(entry) == FileKind::Image, state.unread);
-        let body = photo_tile_body(
-            ix,
-            entry,
-            decor,
-            state,
-            (icon, scale),
-            (picture, pictured),
-            folder_cover,
-            &group,
-        );
+        let body = if let Some(cover) = folder_cover {
+            let on_hover = cx.listener(move |this, hovered: &bool, _, cx| {
+                this.dvd_cover_hovered(ix, *hovered, cx);
+            });
+            dvd_cover_body(
+                cover,
+                state.size,
+                &group,
+                ix,
+                state.pan_folder_cover,
+                on_hover,
+            )
+        } else {
+            photo_tile_body(ix, entry, decor, state, (icon, scale), (picture, pictured))
+        };
         let arrow = picture.and_then(|_| decor.arrow_on_picture(icon));
         let caption = match rename {
             Some(rename) => Some(
@@ -906,6 +913,8 @@ struct TileState {
     unread: bool,
     /// The thumbnail is a resolved video, including a shortcut to a video.
     video: bool,
+    /// A wide folder cover's delayed hover pan is running.
+    pan_folder_cover: bool,
 }
 
 /// `image` over a whole tile of `size`. In pixels, both ways: GPUI gives an image without a width
@@ -989,12 +998,7 @@ fn photo_tile_body(
     state: TileState,
     (icon, scale): (Pixels, f32),
     (picture, pictured): (Option<&Arc<RenderImage>>, bool),
-    folder_cover: Option<Arc<RenderImage>>,
-    group: &SharedString,
 ) -> AnyElement {
-    if let Some(cover) = folder_cover {
-        return dvd_cover_body(cover, state.size, group);
-    }
     match picture {
         Some(picture) => tile_picture(Arc::clone(picture), state.size)
             .debug_selector(move || format!("photo-{ix}-picture"))
@@ -1016,14 +1020,99 @@ fn photo_tile_body(
 }
 
 /// A folder cover in the Photos wall: a portrait image framed as a DVD keep-case, above its name.
-fn dvd_cover_body(image: Arc<RenderImage>, (w, h): (f32, f32), group: &SharedString) -> AnyElement {
+fn dvd_cover_body(
+    image: Arc<RenderImage>,
+    (w, h): (f32, f32),
+    group: &SharedString,
+    ix: usize,
+    pan: bool,
+    on_hover: impl Fn(&bool, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
     let name_room_height = f32::from(name_room());
-    let available_w = (w - f32::from(theme::s_8())).max(0.);
-    let available_h = (h - name_room_height - f32::from(theme::s_8())).max(0.);
+    let available_w = w.max(0.);
+    let available_h = (h - name_room_height).max(0.);
     let case_h = available_h.min(available_w * (7. / 5.));
     let case_w = case_h * (5. / 7.);
+    let image_size = image.size(0);
+    let is_wide = image_size.width.0 > image_size.height.0;
+    let image_width = image_size.width.0 as f32;
+    let image_height = image_size.height.0 as f32;
+    let crop_width = (case_h * image_width / image_height - case_w).max(0.);
     let spine = theme::blend(theme::text(), theme::surface(), 0.72);
     let lip = theme::blend(theme::surface(), theme::text(), 0.16);
+
+    let mut case = div()
+        .debug_selector(|| "dvd-folder-cover".to_owned())
+        .relative()
+        .w(px(case_w))
+        .h(px(case_h))
+        .flex_none()
+        .overflow_hidden()
+        .rounded(theme::r_4())
+        .border_1()
+        .border_color(theme::line());
+    if is_wide {
+        case.interactivity().on_hover(on_hover);
+    }
+    let case = case
+        .bg(theme::surface())
+        .shadow(theme::elev_1())
+        .group_hover(group.clone(), |d| {
+            d.border_color(theme::signal_line()).shadow(theme::elev_2())
+        })
+        .child(if is_wide {
+            img(image)
+                .absolute()
+                .top_0()
+                .h_full()
+                .w(px(case_h * image_width / image_height))
+                .object_fit(ObjectFit::Fill)
+                .with_spring(
+                    format!("dvd-cover-pan-{ix}"),
+                    SpringAnimation::new(SpringConfig::new(220., 30., 1.)).to(if pan {
+                        1.
+                    } else {
+                        0.
+                    }),
+                    move |image, progress| {
+                        // Zero aligns the front (right); one exposes the back (left).
+                        image.left(px(-crop_width * (1. - progress.clamp(0., 1.))))
+                    },
+                )
+                .into_any_element()
+        } else {
+            img(image)
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .into_any_element()
+        })
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .w(px(2.))
+                .bg(spine),
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left(px(2.))
+                .bottom_0()
+                .w(px(1.))
+                .bg(theme::blend(theme::surface(), theme::clear(), 0.5)),
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(3.))
+                .bg(lip),
+        );
 
     div()
         .size_full()
@@ -1031,51 +1120,7 @@ fn dvd_cover_body(image: Arc<RenderImage>, (w, h): (f32, f32), group: &SharedStr
         .items_center()
         .justify_center()
         .pb(px(name_room_height))
-        .child(
-            div()
-                .debug_selector(|| "dvd-folder-cover".to_owned())
-                .relative()
-                .w(px(case_w))
-                .h(px(case_h))
-                .flex_none()
-                .overflow_hidden()
-                .rounded(theme::r_4())
-                .border_1()
-                .border_color(theme::line())
-                .bg(theme::surface())
-                .shadow(theme::elev_1())
-                .group_hover(group.clone(), |d| {
-                    d.border_color(theme::signal_line()).shadow(theme::elev_2())
-                })
-                .child(img(image).size_full().object_fit(ObjectFit::Cover))
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left_0()
-                        .w(px(2.))
-                        .bg(spine),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left(px(2.))
-                        .bottom_0()
-                        .w(px(1.))
-                        .bg(theme::blend(theme::surface(), theme::clear(), 0.5)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(3.))
-                        .bg(lip),
-                ),
-        )
+        .child(case)
         .into_any_element()
 }
 

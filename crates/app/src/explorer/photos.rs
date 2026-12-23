@@ -24,7 +24,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::motion::Slide;
 use arke_core::Entry;
@@ -89,6 +89,10 @@ pub(crate) struct PhotoWall {
     pub(super) resize: Option<PhotoResize>,
     /// The tile the pointer rests over, so its resize grip can be shown only there.
     pub(super) hovered: Option<usize>,
+    /// A wide DVD cover that has been hovered for a second, keyed by its tile index.
+    pub(super) folder_cover_pan: Cell<Option<usize>>,
+    /// The cover and start time of the current wide-cover hover.
+    folder_cover_hover: Cell<Option<(usize, Instant)>>,
     /// Bounds gliding to their new positions after a custom size change.
     pub(super) reflow: RefCell<PhotoReflow>,
     /// Shallow image-only covers for folders in Photos, keyed by their path and modification time.
@@ -123,9 +127,7 @@ impl Explorer {
         let fs = Arc::clone(&self.services.fs);
         let decoded = cx.background_spawn(async move { resolve_folder_cover(&*fs, &path) });
         cx.spawn(async move |this, cx| {
-            let image = decoded
-                .await
-                .map(|rgba| Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])));
+            let image = decoded.await.and_then(folder_cover_to_render_image);
             let _ = this.update(cx, |this, cx| {
                 let mut covers = this.photos.folder_covers.borrow_mut();
                 covers.pending.remove(&key);
@@ -148,6 +150,14 @@ fn resolve_folder_cover(
     let bytes = fs.read(&folder.join(&*cover.name), 64 * 1024 * 1024).ok()?;
     let image = arke_core::thumbs::load_any_image(&bytes).ok()?;
     Some(image.thumbnail(256, 384).into_rgba8())
+}
+
+fn folder_cover_to_render_image(rgba: image::RgbaImage) -> Option<Arc<RenderImage>> {
+    crate::media::to_render_image(arke_core::thumbs::Thumbnail {
+        width: rgba.width(),
+        height: rgba.height(),
+        rgba: rgba.into_raw(),
+    })
 }
 
 fn select_folder_cover(entries: impl IntoIterator<Item = Entry>) -> Option<Entry> {
@@ -1369,6 +1379,32 @@ impl Explorer {
         }
     }
 
+    pub(crate) fn dvd_cover_hovered(&mut self, ix: usize, hovered: bool, cx: &mut Context<Self>) {
+        if hovered {
+            let started = Instant::now();
+            self.photos.folder_cover_hover.set(Some((ix, started)));
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.photos.folder_cover_hover.get() == Some((ix, started)) {
+                        this.photos.folder_cover_pan.set(Some(ix));
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        } else if self
+            .photos
+            .folder_cover_hover
+            .get()
+            .is_some_and(|(hovered_ix, _)| hovered_ix == ix)
+        {
+            self.photos.folder_cover_hover.set(None);
+            self.photos.folder_cover_pan.set(None);
+            cx.notify();
+        }
+    }
+
     pub(super) fn photo_size(&self, name: &str) -> f32 {
         self.photos
             .custom_sizes
@@ -1434,7 +1470,7 @@ impl Explorer {
 mod folder_cover_tests {
     use arke_core::{Entry, EntryKind};
 
-    use super::select_folder_cover;
+    use super::{folder_cover_to_render_image, select_folder_cover};
 
     fn file(name: &str) -> Entry {
         Entry::new(name, EntryKind::File, 0, None, 0)
@@ -1462,5 +1498,12 @@ mod folder_cover_tests {
             Some("alpha.JPG".to_owned())
         );
         assert!(select_folder_cover([file("movie.mp4")]).is_none());
+    }
+
+    #[test]
+    fn cover_pixels_are_converted_from_rgba_to_bgra() {
+        let rgba = image::RgbaImage::from_raw(1, 1, vec![255, 0, 0, 255]).unwrap();
+        let image = folder_cover_to_render_image(rgba).expect("a renderable cover");
+        assert_eq!(image.as_bytes(0).unwrap(), [0, 0, 255, 255]);
     }
 }
