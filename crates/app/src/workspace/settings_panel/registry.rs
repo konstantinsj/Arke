@@ -744,6 +744,16 @@ pub(super) static ROWS: &[Row] = &[
         Cow::Owned(format!("{}%", s.video_thumbnail_percent))
     })),
     Row::new(
+        (P::Browsing, G::Shown, 57),
+        "video-thumbnail-count",
+        "settings.video_thumbnail_count",
+        files::video_thumbnail_count,
+    )
+    .sub()
+    .holds(plain!(video_thumbnail_count, |s| {
+        Cow::Owned(s.video_thumbnail_count.to_string())
+    })),
+    Row::new(
         (P::Browsing, G::Shown, 60),
         "network-thumbnails",
         "settings.network_thumbnails",

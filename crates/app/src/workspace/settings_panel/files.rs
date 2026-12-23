@@ -174,6 +174,74 @@ fn set_video_thumbnail_percent(percent: u8, cx: &mut App) {
     }
 }
 
+/// How many frames a video thumbnail has for hover scrubbing.
+pub(super) fn video_thumbnail_count(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    let value = p.s.video_thumbnail_count.clamp(1, 5);
+    let slider = crate::slider::slider(
+        f32::from(value - 1) / 4.,
+        Rc::clone(&p.panel.slider_drag),
+        Rc::new(|fraction: f32, _: &mut Window, cx: &mut App| {
+            let count = (fraction.clamp(0., 1.) * 4.).round() as u8 + 1;
+            set_video_thumbnail_count(count, cx);
+        }),
+    )
+    .w(theme::scaled_px(160.))
+    .max_w_full();
+    let label = t!("settings.video_thumbnail_count");
+    let control = div()
+        .id("video-thumbnail-count")
+        .debug_selector(|| "video-thumbnail-count".to_owned())
+        .a11y(gpui::Role::Slider, label.clone().into_owned())
+        .when(crate::a11y::active(), |d| d.aria_value(value.to_string()))
+        .a11y_node(move |node| {
+            node.set_numeric_value(f64::from(value));
+            node.set_min_numeric_value(1.);
+            node.set_max_numeric_value(5.);
+            node.set_numeric_value_step(1.);
+        })
+        .key_stop()
+        .rounded(theme::r_8())
+        .on_key_down(move |event: &gpui::KeyDownEvent, _, cx| {
+            if event.keystroke.modifiers.modified() {
+                return;
+            }
+            let to = match event.keystroke.key.as_str() {
+                "left" | "down" => value.saturating_sub(1).max(1),
+                "right" | "up" => value.saturating_add(1).min(5),
+                "pagedown" | "home" => 1,
+                "pageup" | "end" => 5,
+                _ => return,
+            };
+            cx.stop_propagation();
+            set_video_thumbnail_count(to, cx);
+        })
+        .child(slider);
+    sub_row_with(
+        label,
+        None,
+        two_controls(
+            div()
+                .w(theme::scaled_px(40.))
+                .text_color(theme::text_muted())
+                .child(value.to_string()),
+            theme::s_8(),
+            control,
+        ),
+    )
+}
+
+fn set_video_thumbnail_count(count: u8, cx: &mut App) {
+    let count = count.clamp(1, 5);
+    if SettingsStore::global(cx)
+        .read(cx)
+        .settings
+        .video_thumbnail_count
+        != count
+    {
+        set(cx, |settings| settings.video_thumbnail_count = count);
+    }
+}
+
 /// "Show thumbnails": the switch, with "Clear cache (size)" beside it while the cache holds
 /// anything (the size is counted at startup, off the UI thread).
 fn thumbnail_controls(s: &Settings, cx: &mut Context<SettingsPanel>) -> AnyElement {

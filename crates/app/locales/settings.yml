@@ -3077,6 +3077,22 @@ settings.video_thumbnail_percent:
   it: Posizione della miniatura video (%)
   pl: Pozycja miniatury wideo (%)
   uk: Позиція мініатюри відео (%)
+settings.video_thumbnail_count:
+  en: Video preview thumbnails
+  zh-TW: 影片預覽縮圖數量
+  zh-CN: 视频预览缩略图数量
+  de: Anzahl der Videovorschaubilder
+  es: Número de miniaturas de vista previa de vídeo
+  pt-BR: Quantidade de miniaturas de vídeo
+  ja: 動画プレビューのサムネイル数
+  ru: Количество кадров предпросмотра видео
+  fr: Nombre de vignettes d’aperçu vidéo
+  ko: 비디오 미리보기 썸네일 수
+  th: จำนวนภาพตัวอย่างวิดีโอ
+  vi: Số hình thu nhỏ xem trước video
+  it: Numero di miniature di anteprima video
+  pl: Liczba miniatur podglądu wideo
+  uk: Кількість мініатюр попереднього перегляду відео
 settings.clear_thumbnail_cache:
   en: "Clear cache (%{size})"
   zh-TW: "清除快取（%{size}）"

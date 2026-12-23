@@ -44,6 +44,11 @@ pub(crate) const HOST_ARG: &str = "--thumb-host";
 const TIMEOUT: Duration = Duration::from_secs(8);
 #[cfg(test)]
 const TIMEOUT: Duration = Duration::from_millis(1500);
+/// Five frame extractions can take longer than a single thumbnail request.
+#[cfg(not(test))]
+const VIDEO_FRAMES_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const VIDEO_FRAMES_TIMEOUT: Duration = Duration::from_secs(5);
 /// The host exits after this long without a request.
 #[cfg(not(test))]
 const IDLE: Duration = Duration::from_secs(60);
@@ -81,10 +86,16 @@ struct Request {
     max_side: u32,
     #[serde(default = "default_video_thumbnail_percent")]
     video_thumbnail_percent: u8,
+    #[serde(default = "default_video_thumbnail_count")]
+    video_thumbnail_count: u8,
 }
 
 fn default_video_thumbnail_percent() -> u8 {
     15
+}
+
+fn default_video_thumbnail_count() -> u8 {
+    1
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -92,6 +103,9 @@ struct Reply {
     id: u64,
     /// The compressed picture as hex, `None` when Windows has no thumbnail for the file.
     picture: Option<String>,
+    /// Multi-frame video preview images. `picture` remains for older hosts and single-image users.
+    #[serde(default)]
+    pictures: Vec<String>,
     /// What a [`Kind::Details`] request asked for (`None`: nothing known).
     #[serde(default)]
     details: Option<MediaDetails>,
@@ -139,8 +153,8 @@ pub(crate) fn run() {
     let mut out = std::io::stdout().lock();
     while let Ok(request) = rx.recv_timeout(IDLE) {
         let mut pending = false;
-        let (picture, details, why) = match request.kind {
-            Kind::Details => (None, details_of(&request.path), None),
+        let (picture, pictures, details, why) = match request.kind {
+            Kind::Details => (None, Vec::new(), details_of(&request.path), None),
             kind @ (Kind::Cached | Kind::Cloud) => {
                 let cached_only = matches!(kind, Kind::Cached);
                 let made = make_cloud(&request.path, request.max_side, cached_only);
@@ -150,19 +164,27 @@ pub(crate) fn run() {
                     .as_ref()
                     .and_then(arke_core::thumb_cache::encode);
                 let hex = bytes.map(|bytes| arke_core::format::hex(&bytes));
-                (hex, None, made.why)
+                (hex.clone(), hex.into_iter().collect(), None, made.why)
             }
             kind => match make(
                 kind,
                 &request.path,
                 request.max_side,
                 request.video_thumbnail_percent,
+                request.video_thumbnail_count,
             ) {
-                Ok(t) => match arke_core::thumb_cache::encode(&t) {
-                    Some(bytes) => (Some(arke_core::format::hex(&bytes)), None, None),
-                    None => (None, None, Some("the picture could not be encoded".into())),
-                },
-                Err(why) => (None, None, Some(why)),
+                Ok(frames) => {
+                    let pictures: Vec<String> = frames
+                        .iter()
+                        .filter_map(arke_core::thumb_cache::encode)
+                        .map(|bytes| arke_core::format::hex(&bytes))
+                        .collect();
+                    let picture = pictures.first().cloned();
+                    let why = (pictures.len() != frames.len())
+                        .then(|| "a picture could not be encoded".to_owned());
+                    (picture, pictures, None, why)
+                }
+                Err(why) => (None, Vec::new(), None, Some(why)),
             },
         };
         let pdf_missing =
@@ -170,6 +192,7 @@ pub(crate) fn run() {
         let reply = Reply {
             id: request.id,
             picture,
+            pictures,
             details,
             why,
             pending,
@@ -190,14 +213,22 @@ fn make(
     path: &Path,
     max_side: u32,
     video_thumbnail_percent: u8,
-) -> Result<Thumbnail, String> {
+    video_thumbnail_count: u8,
+) -> Result<Vec<Thumbnail>, String> {
     match kind {
-        Kind::Video => match ffmpeg_video_thumbnail(path, max_side, video_thumbnail_percent) {
-            Some(thumb) => Ok(thumb),
-            None => crate::platform::sys::make_video_thumbnail(path, max_side),
+        Kind::Video => match ffmpeg_video_frames(
+            path,
+            max_side,
+            video_thumbnail_count,
+            (video_thumbnail_count == 1).then_some(video_thumbnail_percent),
+        ) {
+            Some(frames) if !frames.is_empty() => Ok(frames),
+            _ => {
+                crate::platform::sys::make_video_thumbnail(path, max_side).map(|frame| vec![frame])
+            }
         },
         Kind::Pdf => crate::platform::sys::render_pdf_page(path, 0, (max_side, max_side))
-            .map(|r| r.image)
+            .map(|r| vec![r.image])
             .map_err(|e| match &e {
                 crate::shell::PlatformError::Os(os) if os.is_class_not_registered() => {
                     PDF_MISSING_WHY.to_owned()
@@ -214,7 +245,7 @@ use crate::platform::sys::make_cloud_thumbnail as make_cloud;
 #[cfg(not(test))]
 const VIDEO_FRAME_SIZE: u32 = 512;
 #[cfg(not(test))]
-const VIDEO_FRAME_CACHE_MAX: usize = 64;
+const VIDEO_FRAME_CACHE_MAX: usize = 12;
 
 #[cfg(not(test))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -222,15 +253,22 @@ struct VideoFrameKey {
     path: PathBuf,
     modified: Option<SystemTime>,
     size: Option<u64>,
-    percent: u8,
+    count: u8,
+    percent: Option<u8>,
 }
 
 #[cfg(not(test))]
-static VIDEO_FRAMES: OnceLock<Mutex<HashMap<VideoFrameKey, Thumbnail>>> = OnceLock::new();
+static VIDEO_FRAMES: OnceLock<Mutex<HashMap<VideoFrameKey, Vec<Thumbnail>>>> = OnceLock::new();
 
 #[cfg(not(test))]
-fn ffmpeg_video_thumbnail(path: &Path, max_side: u32, percent: u8) -> Option<Thumbnail> {
-    let percent = percent.min(95);
+fn ffmpeg_video_frames(
+    path: &Path,
+    max_side: u32,
+    count: u8,
+    percent: Option<u8>,
+) -> Option<Vec<Thumbnail>> {
+    let count = count.clamp(1, 5);
+    let percent = percent.map(|percent| percent.min(95));
     let metadata = std::fs::metadata(path).ok();
     let key = VideoFrameKey {
         path: path.to_path_buf(),
@@ -238,25 +276,33 @@ fn ffmpeg_video_thumbnail(path: &Path, max_side: u32, percent: u8) -> Option<Thu
             .as_ref()
             .and_then(|metadata| metadata.modified().ok()),
         size: metadata.map(|metadata| metadata.len()),
+        count,
         percent,
     };
     let mut frames = VIDEO_FRAMES.get_or_init(Mutex::default).lock();
-    let frame = frames.get(&key).cloned().or_else(|| {
-        let frame = ffmpeg_video_frame(path, VIDEO_FRAME_SIZE, percent)?;
+    let source = frames.get(&key).cloned().or_else(|| {
+        let extracted = ffmpeg_video_frames_at_base(path, count, percent)?;
         frames.retain(|cached, _| {
             cached.path != key.path || (cached.modified == key.modified && cached.size == key.size)
         });
         if frames.len() >= VIDEO_FRAME_CACHE_MAX {
             frames.clear();
         }
-        frames.insert(key, frame.clone());
-        Some(frame)
+        frames.insert(key, extracted.clone());
+        Some(extracted)
     })?;
-    fit_video_thumbnail(frame, max_side)
+    source
+        .into_iter()
+        .map(|frame| fit_video_thumbnail(frame, max_side))
+        .collect()
 }
 
 #[cfg(not(test))]
-fn ffmpeg_video_frame(path: &Path, max_side: u32, percent: u8) -> Option<Thumbnail> {
+fn ffmpeg_video_frames_at_base(
+    path: &Path,
+    count: u8,
+    percent: Option<u8>,
+) -> Option<Vec<Thumbnail>> {
     let mut ffprobe = Command::new("ffprobe");
     #[cfg(windows)]
     {
@@ -275,19 +321,37 @@ fn ffmpeg_video_frame(path: &Path, max_side: u32, percent: u8) -> Option<Thumbna
         ])
         .arg(path)
         .output()
-        .ok()?;
-    if !duration.status.success() {
-        return None;
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| {
+            std::str::from_utf8(&output.stdout)
+                .ok()?
+                .trim()
+                .parse::<f64>()
+                .ok()
+        })
+        .filter(|duration| duration.is_finite() && *duration > 0.);
+    let Some(duration) = duration else {
+        return ffmpeg_video_frame_at(path, VIDEO_FRAME_SIZE, None).map(|frame| vec![frame]);
+    };
+    let positions = (0..count).map(|index| {
+        percent.map_or_else(
+            || crate::media::proportional_video_position(duration, count, index),
+            |percent| duration * f64::from(percent) / 100.,
+        )
+    });
+    let mut frames = Vec::with_capacity(usize::from(count));
+    for position in positions {
+        let Some(frame) = ffmpeg_video_frame_at(path, VIDEO_FRAME_SIZE, Some(position)) else {
+            return ffmpeg_video_frame_at(path, VIDEO_FRAME_SIZE, None).map(|frame| vec![frame]);
+        };
+        frames.push(frame);
     }
-    let duration = std::str::from_utf8(&duration.stdout)
-        .ok()?
-        .trim()
-        .parse::<f64>()
-        .ok()?;
-    if !duration.is_finite() || duration <= 0. {
-        return None;
-    }
-    let position = duration * f64::from(percent.min(95)) / 100.;
+    Some(frames)
+}
+
+#[cfg(not(test))]
+fn ffmpeg_video_frame_at(path: &Path, max_side: u32, position: Option<f64>) -> Option<Thumbnail> {
     let filter = format!(
         "scale={side}:{side}:force_original_aspect_ratio=decrease",
         side = max_side.clamp(16, 2048)
@@ -298,10 +362,11 @@ fn ffmpeg_video_frame(path: &Path, max_side: u32, percent: u8) -> Option<Thumbna
         use std::os::windows::process::CommandExt;
         ffmpeg.creation_flags(0x08000000);
     }
+    ffmpeg.stderr(Stdio::null()).args(["-v", "error"]);
+    if let Some(position) = position {
+        ffmpeg.arg("-ss").arg(position.to_string());
+    }
     let frame = ffmpeg
-        .stderr(Stdio::null())
-        .args(["-v", "error", "-ss"])
-        .arg(position.to_string())
         .arg("-i")
         .arg(path)
         .args(["-frames:v", "1", "-vf"])
@@ -312,7 +377,9 @@ fn ffmpeg_video_frame(path: &Path, max_side: u32, percent: u8) -> Option<Thumbna
     if !frame.status.success() {
         return None;
     }
-    let image = image::load_from_memory(&frame.stdout).ok()?.to_rgba8();
+    let image = arke_core::thumbs::load_any_image(&frame.stdout)
+        .ok()?
+        .to_rgba8();
     let (width, height) = image.dimensions();
     Some(Thumbnail {
         width,
@@ -347,9 +414,9 @@ fn make_cloud(path: &Path, max_side: u32, _cached_only: bool) -> CloudThumb {
         .map_or_default(|n| n.to_string_lossy().into_owned());
     let pending = name.starts_with("later");
     let side = if pending { max_side / 2 } else { max_side };
-    match make(Kind::Cloud, path, side, 15) {
-        Ok(picture) => CloudThumb {
-            picture: Some(picture),
+    match make(Kind::Cloud, path, side, 15, 1) {
+        Ok(pictures) => CloudThumb {
+            picture: pictures.into_iter().next(),
             pending,
             why: pending.then(|| "on its way (test)".to_owned()),
         },
@@ -388,7 +455,8 @@ fn make(
     path: &Path,
     max_side: u32,
     _video_thumbnail_percent: u8,
-) -> Result<Thumbnail, String> {
+    _video_thumbnail_count: u8,
+) -> Result<Vec<Thumbnail>, String> {
     let name = path
         .file_name()
         .map_or_default(|n| n.to_string_lossy().into_owned());
@@ -411,11 +479,11 @@ fn make(
         std::thread::sleep(Duration::from_millis(300));
     }
     let side = max_side.clamp(1, 32);
-    Ok(Thumbnail {
+    Ok(vec![Thumbnail {
         width: side,
         height: side,
         rgba: vec![200; (side * side * 4) as usize],
-    })
+    }])
 }
 
 // ───────────────────────── Arke side ─────────────────────────
@@ -472,6 +540,20 @@ pub(crate) fn video_thumbnail_at(
         path,
         max_side,
         percent.min(95),
+    )
+}
+
+/// Proportional frames of a video, extracted and cached at the host's fixed base resolution.
+pub(crate) fn video_thumbnails(
+    path: &Path,
+    max_side: u32,
+    count: u8,
+) -> Result<Option<Vec<Thumbnail>>, HostError> {
+    ask_frames(
+        &mut STATE.get_or_init(Mutex::default).lock(),
+        path,
+        max_side,
+        count.clamp(1, 5),
     )
 }
 
@@ -556,7 +638,7 @@ fn ask_at(
     max_side: u32,
     video_thumbnail_percent: u8,
 ) -> Result<Option<Thumbnail>, HostError> {
-    let reply = exchange_at(state, kind, path, max_side, video_thumbnail_percent)?;
+    let reply = exchange_at(state, kind, path, max_side, video_thumbnail_percent, 1)?;
     let why = reply.as_ref().and_then(|r| r.why.clone());
     if reply.as_ref().is_some_and(|r| r.pdf_missing) {
         note_pdf_missing();
@@ -585,6 +667,36 @@ fn ask_at(
         }
     }
     Ok(picture)
+}
+
+fn ask_frames(
+    state: &mut State,
+    path: &Path,
+    max_side: u32,
+    count: u8,
+) -> Result<Option<Vec<Thumbnail>>, HostError> {
+    let reply = exchange_at(state, Kind::Video, path, max_side, 50, count)?;
+    let why = reply.as_ref().and_then(|reply| reply.why.clone());
+    let Some(reply) = reply else {
+        note_gave_up(Kind::Video, path, None);
+        return Ok(None);
+    };
+    let mut frames: Vec<Thumbnail> = reply
+        .pictures
+        .iter()
+        .filter_map(|picture| picture_of(picture))
+        .collect();
+    if frames.is_empty()
+        && let Some(picture) = reply.picture.as_deref().and_then(picture_of)
+    {
+        frames.push(picture);
+    }
+    if frames.is_empty() {
+        note_gave_up(Kind::Video, path, why.as_deref());
+        return Ok(None);
+    }
+    MADE_PICTURES.first(&gave_up_note(Kind::Video, path, None).0);
+    Ok(Some(frames))
 }
 
 /// Cases ([`gave_up_note`]) that made a picture in this run.
@@ -650,7 +762,7 @@ fn exchange(
     path: &Path,
     max_side: u32,
 ) -> Result<Option<Reply>, HostError> {
-    exchange_at(state, kind, path, max_side, 15)
+    exchange_at(state, kind, path, max_side, 15, 1)
 }
 
 fn exchange_at(
@@ -659,7 +771,13 @@ fn exchange_at(
     path: &Path,
     max_side: u32,
     video_thumbnail_percent: u8,
+    video_thumbnail_count: u8,
 ) -> Result<Option<Reply>, HostError> {
+    let timeout = if matches!(kind, Kind::Video) && video_thumbnail_count > 1 {
+        VIDEO_FRAMES_TIMEOUT
+    } else {
+        TIMEOUT
+    };
     for attempt in 0..2 {
         if state.host.is_none() {
             if state.blocked_until.is_some_and(|t| Instant::now() < t) {
@@ -688,6 +806,7 @@ fn exchange_at(
             path: path.to_path_buf(),
             max_side,
             video_thumbnail_percent,
+            video_thumbnail_count,
         })
         .map_err(|e| HostError::Unavailable(e.to_string()))?;
         let Some(host) = state.host.as_mut() else {
@@ -702,7 +821,7 @@ fn exchange_at(
             continue;
         }
         loop {
-            match host.replies.recv_timeout(TIMEOUT) {
+            match host.replies.recv_timeout(timeout) {
                 Ok(reply) if reply.id == id => return Ok(Some(reply)),
                 // A late answer to a request given up on before.
                 Ok(_) => {}
@@ -710,7 +829,7 @@ fn exchange_at(
                     log::warn!(
                         "thumbnail host: no thumbnail of {} after {} ms, ending it",
                         path.display(),
-                        TIMEOUT.as_millis()
+                        timeout.as_millis()
                     );
                     state.host = None;
                     return Ok(None);

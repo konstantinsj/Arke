@@ -11,7 +11,7 @@
 //! reads and asks nothing.
 
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arke_core::Entry;
@@ -131,6 +131,7 @@ pub(in crate::explorer) struct Decoration {
     /// The bytes of `name` that have the words searched for.
     found: Vec<Range<usize>>,
     icon: ItemIcon,
+    video_frames: Option<Arc<[Arc<RenderImage>]>>,
     /// A symlink or junction, which gets Explorer's shortcut arrow.
     link: bool,
     /// A `.lnk`, whose icon has the arrow already, but not its target's thumbnail when it shows that
@@ -144,7 +145,35 @@ pub(in crate::explorer) struct Decoration {
     tip: Option<SharedString>,
 }
 
+#[derive(Clone, Default)]
+pub(super) struct VideoScrub {
+    pub(super) frame_index: usize,
+    pub(super) hovered: bool,
+    pub(super) hit_test: Option<(PathBuf, Pixels, Pixels, usize)>,
+}
+
 impl Explorer {
+    pub(super) fn video_scrub_for_tile(
+        &self,
+        entry: &Entry,
+        decor: &Decoration,
+        left: Pixels,
+        width: Pixels,
+    ) -> VideoScrub {
+        let count = decor.video_frame_count();
+        let path = (count > 1)
+            .then(|| self.current_path().map(|dir| dir.join(&*entry.name)))
+            .flatten();
+        let (frame_index, hovered) = path
+            .as_deref()
+            .map_or((0, false), |path| self.video_hover_for(path));
+        VideoScrub {
+            frame_index,
+            hovered,
+            hit_test: path.map(|path| (path, left, width, count)),
+        }
+    }
+
     /// What the items `items` of the folder shown (indexes into `entries`, named `names`) are
     /// decorated by; `images` are their pictures, and their icons are drawn `icon` wide.
     pub(super) fn marks(
@@ -269,6 +298,9 @@ impl Explorer {
         marks: &Marks,
     ) -> Decoration {
         let image = marks.images.get(k).cloned().flatten();
+        let video_frames = image
+            .as_ref()
+            .and_then(|picture| picture.video_frames.clone());
         let icon = match (image, marks.known.get(k).copied().flatten()) {
             _ if marks.shares => ItemIcon::Share,
             // A plain folder only gets an image for its pictures: a custom icon makes it another
@@ -298,6 +330,7 @@ impl Explorer {
             name,
             found,
             icon,
+            video_frames,
             link: entry.is_link(),
             shortcut: entry.extension() == "lnk",
             app: marks.apps.get(k).cloned().flatten(),
@@ -308,6 +341,37 @@ impl Explorer {
             tip: cut_off.then(|| whole_name(entry)),
         }
     }
+}
+
+pub(super) fn video_frame_indicator(count: usize, active: usize) -> Option<Div> {
+    (count > 1).then(|| {
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom(theme::s_6())
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .flex()
+                    .gap(theme::s_2())
+                    .px(theme::s_4())
+                    .py(theme::s_2())
+                    .rounded(theme::R_FULL)
+                    .bg(theme::overlay())
+                    .children((0..count).map(|index| {
+                        div()
+                            .size(theme::s_2())
+                            .rounded(theme::R_FULL)
+                            .bg(if index == active {
+                                theme::text()
+                            } else {
+                                theme::text_subtle()
+                            })
+                    })),
+            )
+    })
 }
 
 /// The bytes of `shown`, `entry`'s name as shown, that have `words`. They are looked for in the
@@ -446,6 +510,14 @@ impl Decoration {
         }
     }
 
+    pub(super) fn video_frame_count(&self) -> usize {
+        self.video_frames.as_ref().map_or(0, |frames| frames.len())
+    }
+
+    pub(super) fn video_frame(&self, index: usize) -> Option<&Arc<RenderImage>> {
+        self.video_frames.as_ref()?.get(index)
+    }
+
     /// The item's icon, `icon` wide, or its thumbnail, `image` wide, on a display scaled by
     /// `scale`: with the shortcut arrow of a symlink or junction, and the icon of the app that
     /// opens it on one of Arke's own type icons (#280).
@@ -455,6 +527,17 @@ impl Decoration {
         image: Pixels,
         icon: Pixels,
         scale: f32,
+    ) -> AnyElement {
+        self.visual_at_frame(entry, image, icon, scale, 0)
+    }
+
+    pub(in crate::explorer) fn visual_at_frame(
+        &self,
+        entry: &Entry,
+        image: Pixels,
+        icon: Pixels,
+        scale: f32,
+        frame: usize,
     ) -> AnyElement {
         let arrow = self.link || self.shows_target();
         #[cfg(test)]
@@ -468,7 +551,14 @@ impl Decoration {
             ItemIcon::Share => crate::assets::tinted(Icon::NetDrive, icon, theme::text_muted()),
             ItemIcon::Pictures(pictures) => folder_with_pictures(Arc::clone(pictures), icon),
             ItemIcon::Known(kind) => known_visual(entry, *kind, icon),
-            ItemIcon::Own(own) => own_visual(Arc::clone(own), image, icon, scale),
+            ItemIcon::Own(own) => own_visual(
+                self.video_frame(frame)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::clone(own)),
+                image,
+                icon,
+                scale,
+            ),
             ItemIcon::OwnIcon(own) => file_icon(Arc::clone(own), image),
             ItemIcon::Target(target) => entry_icon(target, icon),
             ItemIcon::Type => entry_icon(entry, icon),

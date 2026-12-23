@@ -1173,6 +1173,8 @@ pub(crate) struct Explorer {
     /// Details view tree: expanded folders and their listings (`explorer/tree.rs`).
     tree: tree::Tree,
     pub(crate) media: Entity<MediaStore>,
+    /// The video tile currently under the pointer and the frame selected by horizontal position.
+    hovered_video: Option<(PathBuf, usize)>,
     /// Parent window (HWND) for file operation dialogs.
     owner: Option<WindowRef>,
     pub(crate) renaming: Option<ops::Renaming>,
@@ -1330,6 +1332,8 @@ pub(crate) struct DisplayPrefs {
     pub(crate) show_thumbnails: bool,
     /// Frame position for video thumbnails in percent.
     pub(crate) video_thumbnail_percent: u8,
+    /// Number of proportional frames extracted for each video thumbnail.
+    pub(crate) video_thumbnail_count: u8,
     /// Read images and exe icons on network locations too (settings, off by default).
     pub(crate) network_thumbnails: bool,
     /// Names given to mapped drives and network places (settings), shown for their roots.
@@ -1359,6 +1363,7 @@ impl DisplayPrefs {
             group: settings.default_grouping(),
             show_thumbnails: settings.show_thumbnails,
             video_thumbnail_percent: settings.video_thumbnail_percent,
+            video_thumbnail_count: settings.video_thumbnail_count.clamp(1, 5),
             network_thumbnails: settings.network_thumbnails,
             place_names: settings.place_names.clone(),
             language: crate::settings::Language::System,
@@ -1466,6 +1471,58 @@ pub(crate) const HISTORY_MENU_MAX: usize = 15;
 pub(crate) const MENU_NEW_TAB_IN_FRONT: bool = false;
 
 impl Explorer {
+    pub(super) fn video_hover_for(&self, path: &Path) -> (usize, bool) {
+        self.hovered_video
+            .as_ref()
+            .filter(|(hovered, _)| hovered == path)
+            .map_or((0, false), |(_, frame)| (*frame, true))
+    }
+
+    pub(super) fn video_hover_changed(
+        &mut self,
+        path: &Path,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = if hovered {
+            let next = (path.to_path_buf(), 0);
+            if self.hovered_video.as_ref() == Some(&next) {
+                false
+            } else {
+                self.hovered_video = Some(next);
+                true
+            }
+        } else if self
+            .hovered_video
+            .as_ref()
+            .is_some_and(|(hovered, _)| hovered == path)
+        {
+            self.hovered_video = None;
+            true
+        } else {
+            false
+        };
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn video_hover_moved(
+        &mut self,
+        path: &Path,
+        rel_x: f32,
+        width: f32,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let frame = crate::media::video_frame_index(rel_x, width, count);
+        let next = (path.to_path_buf(), frame);
+        if self.hovered_video.as_ref() != Some(&next) {
+            self.hovered_video = Some(next);
+            cx.notify();
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "Many fields, each needing an initial value; splitting this up would read worse"
@@ -1606,6 +1663,7 @@ impl Explorer {
             sort_options: sortopts::SortOptions::new(),
             tree: tree::Tree::new(settings.read(cx).settings.details_tree),
             media,
+            hovered_video: None,
             owner: Self::owner_from(window),
             renaming: None,
             rename_in_flight: None,
@@ -1758,6 +1816,11 @@ impl Explorer {
             self.display.status_chip = settings.status_chip;
             self.display.show_thumbnails = settings.show_thumbnails;
             self.display.video_thumbnail_percent = settings.video_thumbnail_percent;
+            let video_thumbnail_count = settings.video_thumbnail_count.clamp(1, 5);
+            if self.display.video_thumbnail_count != video_thumbnail_count {
+                self.hovered_video = None;
+            }
+            self.display.video_thumbnail_count = video_thumbnail_count;
             self.display.network_thumbnails = settings.network_thumbnails;
             if self.display.place_names != settings.place_names {
                 self.display.place_names = settings.place_names.clone();

@@ -186,6 +186,8 @@ pub(crate) fn is_preview(image: &RenderImage) -> bool {
 #[derive(Clone)]
 pub(crate) struct ItemPicture {
     pub(crate) image: Arc<RenderImage>,
+    /// Alternate frames available while hovering a video tile.
+    pub(crate) video_frames: Option<Arc<[Arc<RenderImage>]>>,
     /// It is the file's own icon (a program's, a shortcut's), which fills a tile as a thumbnail
     /// does (#2315); the icon of a type or of a folder keeps the size of Arke's icons.
     pub(crate) own_icon: bool,
@@ -204,6 +206,8 @@ pub(crate) struct MediaKey {
     px: u32,
     /// Requested frame position for video files; unused for other media.
     video_thumbnail_percent: u8,
+    /// Number of proportional frames requested for video clips.
+    video_thumbnail_count: u8,
 }
 
 /// Per extension: whether the registered icon is the file itself (so no type icon exists), as
@@ -700,6 +704,7 @@ impl MediaKey {
                 kind: MediaKind::Thumbnail,
                 px,
                 video_thumbnail_percent: 15,
+                video_thumbnail_count: 1,
             });
         }
         // A type the theme has no icon for but Windows has a thumbnail provider for (a macro
@@ -719,6 +724,7 @@ impl MediaKey {
                 kind: MediaKind::Video,
                 px,
                 video_thumbnail_percent: 15,
+                video_thumbnail_count: 1,
             });
         }
         if wants_type_icon(entry)
@@ -734,6 +740,7 @@ impl MediaKey {
                 kind: MediaKind::SystemIcon,
                 px: 0,
                 video_thumbnail_percent: 15,
+                video_thumbnail_count: 1,
             });
         }
         if let Some(key) = Self::type_icon(entry) {
@@ -775,6 +782,7 @@ impl MediaKey {
             kind,
             px,
             video_thumbnail_percent: 15,
+            video_thumbnail_count: 1,
         })
     }
 
@@ -795,6 +803,7 @@ impl MediaKey {
                     kind: MediaKind::Device,
                     px: DEVICE_PX,
                     video_thumbnail_percent: 15,
+                    video_thumbnail_count: 1,
                 });
             }
         }
@@ -815,6 +824,7 @@ impl MediaKey {
                 kind: MediaKind::FolderIcon,
                 px: 0,
                 video_thumbnail_percent: 15,
+                video_thumbnail_count: 1,
             })
     }
 
@@ -849,6 +859,7 @@ impl MediaKey {
             kind: MediaKind::FolderPictures,
             px,
             video_thumbnail_percent: video_thumbnail_percent.min(95),
+            video_thumbnail_count: 1,
         })
     }
 
@@ -862,6 +873,7 @@ impl MediaKey {
             kind: MediaKind::FolderIcon,
             px,
             video_thumbnail_percent: 15,
+            video_thumbnail_count: 1,
         }
     }
 
@@ -883,6 +895,7 @@ impl MediaKey {
             kind,
             px,
             video_thumbnail_percent: 15,
+            video_thumbnail_count: 1,
         }
     }
 
@@ -927,10 +940,26 @@ impl MediaKey {
 
     /// Uses the selected frame position for a video clip, leaving other provider thumbnails alone.
     pub(crate) fn with_video_thumbnail_percent(mut self, percent: u8) -> Self {
-        if self.kind == MediaKind::FolderPictures || self.is_video_clip() {
+        if self.is_video_clip() {
+            self.video_thumbnail_count = 1;
+            self.video_thumbnail_percent = percent.min(95);
+        } else if self.kind == MediaKind::FolderPictures {
             self.video_thumbnail_percent = percent.min(95);
         }
         self
+    }
+
+    /// Uses the first proportional frame's position to distinguish this clip's requested frame set.
+    pub(crate) fn with_video_thumbnail_count(mut self, count: u8) -> Self {
+        if self.is_video_clip() {
+            self.video_thumbnail_count = count.clamp(1, 5);
+            self.video_thumbnail_percent = video_frame_percent(self.video_thumbnail_count, 0);
+        }
+        self
+    }
+
+    fn video_thumbnail_count(&self) -> u8 {
+        self.video_thumbnail_count.clamp(1, 5)
     }
 
     pub(crate) fn is_video_clip(&self) -> bool {
@@ -995,6 +1024,12 @@ impl MediaKey {
         }
     }
 
+    fn thumb_key_at_video_percent(&self, percent: u8) -> ThumbKey {
+        let mut key = self.thumb_key();
+        key.video_thumbnail_percent = Some(percent);
+        key
+    }
+
     fn thumb_cache_px(&self) -> u32 {
         #[cfg(windows)]
         {
@@ -1011,8 +1046,25 @@ impl MediaKey {
     }
 }
 
+fn video_frame_percent(count: u8, index: usize) -> u8 {
+    proportional_video_position(100., count, index as u8).round() as u8
+}
+
+pub(crate) fn proportional_video_position(total: f64, count: u8, index: u8) -> f64 {
+    let count = count.clamp(1, 5);
+    total * f64::from(index.min(count - 1) + 1) / f64::from(count + 1)
+}
+
+pub(crate) fn video_frame_index(rel_x: f32, width: f32, count: usize) -> usize {
+    if count == 0 || width <= 0. {
+        return 0;
+    }
+    ((rel_x / width * count as f32).floor() as usize).min(count - 1)
+}
+
 enum MediaEvent {
     Loaded(MediaKey, Option<Thumbnail>),
+    VideoFrames(MediaKey, Vec<Thumbnail>),
     /// A folder's `desktop.ini` says it is one of Windows' own folders (#915): it has no picture,
     /// and the list draws Arke's icon for that folder.
     Known(MediaKey, KnownFolder),
@@ -1040,7 +1092,7 @@ impl Global for GlobalMedia {}
 pub(crate) struct MediaStore {
     services: Services,
     /// Decoded images; a `None` means loading failed (not retried until the file changes).
-    decoded: Decoded<MediaKey, Arc<RenderImage>>,
+    decoded: Decoded<MediaKey, Arc<[Arc<RenderImage>]>>,
     /// What each view on screen wants, by view and window.
     pins: Pins<MediaKey, EntityId, WindowId>,
     thumbs: Loader<MediaKey>,
@@ -1601,8 +1653,7 @@ fn recolored(image: &RenderImage) -> Option<Arc<RenderImage>> {
 }
 
 /// The loader of pictures the system's thumbnail providers make in the thumbnail host: videos'
-/// frames and audio's covers ([`MediaKind::Video`]). One at a time: the host makes them one by one
-/// anyway.
+/// frames and audio's covers ([`MediaKind::Video`]).
 fn video_loader(
     services: &Services,
     tx: &flume::Sender<MediaEvent>,
@@ -1620,46 +1671,167 @@ fn video_loader(
     // be asked at all: that's not the file's doing.
     let failed: Arc<parking_lot::Mutex<HashSet<ThumbKey>>> = Arc::default();
     Loader::new("video-thumbnail", 1, move |key: &MediaKey| {
-        let thumb_key = key.thumb_key();
-        let thumb = if failed.lock().contains(&thumb_key) {
-            None
-        } else if (is_ts_path(&key.path) || is_mod_path(&key.path))
-            && !is_ts_stream(fs.as_ref(), &key.path, key.modified, key.size)
-        {
-            // TypeScript, not a recording, or a `.mod` that isn't a video (a Go module file, any
-            // text): Windows isn't asked.
-            failed.lock().insert(thumb_key);
-            None
-        } else {
-            let mut unavailable = false;
-            let made = thumb_cache().load(&thumb_key, || {
-                // Elsewhere a thumbnailer of the desktop's reads the file here: on a disk that
-                // seeks, in its turn, as the pictures are read.
-                #[cfg(not(windows))]
-                let turn = turns.turn(&key.path);
-                #[cfg(not(windows))]
-                let _turn = turn.as_ref().map(|turn| turn.lock());
-                shell
-                    .video_thumbnail_at(&key.path, thumb_key.px.max(1), key.video_thumbnail_percent)
-                    .unwrap_or_else(|_| {
-                        unavailable = true;
-                        None
-                    })
-            });
-            if unavailable {
-                let _ = tx.send(MediaEvent::Unavailable(key.clone()));
-                return;
-            }
-            if made.is_none() {
-                failed.lock().insert(thumb_key);
-                // A type with a registered provider that made none for this file goes back to its
-                // type icon.
-                remember_no_preview(key);
-            }
-            made
+        #[cfg(not(windows))]
+        let frames = load_video_frames(key, shell.as_ref(), fs.as_ref(), &turns, &failed);
+        #[cfg(windows)]
+        let frames = load_video_frames(key, shell.as_ref(), fs.as_ref(), &failed);
+        let Ok(frames) = frames else {
+            let _ = tx.send(MediaEvent::Unavailable(key.clone()));
+            return;
         };
-        let _ = tx.send(MediaEvent::Loaded(key.clone(), thumb));
+        if key.is_video_clip() {
+            let _ = tx.send(MediaEvent::VideoFrames(key.clone(), frames));
+        } else {
+            let _ = tx.send(MediaEvent::Loaded(key.clone(), frames.into_iter().next()));
+        }
     })
+}
+
+fn load_video_frames(
+    key: &MediaKey,
+    shell: &dyn crate::shell::Shell,
+    fs: &dyn arke_core::Fs,
+    #[cfg(not(windows))] turns: &DiskTurns,
+    failed: &Mutex<HashSet<ThumbKey>>,
+) -> Result<Vec<Thumbnail>, ()> {
+    let thumb_key = key.thumb_key();
+    let is_clip = key.is_video_clip();
+    if failed.lock().contains(&thumb_key) {
+        return Ok(Vec::new());
+    }
+    if (is_ts_path(&key.path) || is_mod_path(&key.path))
+        && !is_ts_stream(fs, &key.path, key.modified, key.size)
+    {
+        failed.lock().insert(thumb_key);
+        return Ok(Vec::new());
+    }
+    if !is_clip {
+        let mut unavailable = false;
+        let frame = thumb_cache().load(&thumb_key, || {
+            #[cfg(not(windows))]
+            let turn = turns.turn(&key.path);
+            #[cfg(not(windows))]
+            let _turn = turn.as_ref().map(|turn| turn.lock());
+            shell
+                .video_thumbnail_at(&key.path, thumb_key.px.max(1), key.video_thumbnail_percent)
+                .unwrap_or_else(|error| {
+                    log::info!(
+                        "video thumbnail unavailable for {}: {error}",
+                        key.path.display()
+                    );
+                    unavailable = true;
+                    None
+                })
+        });
+        if unavailable {
+            return Err(());
+        }
+        if frame.is_none() {
+            failed.lock().insert(thumb_key);
+            remember_no_preview(key);
+        }
+        return Ok(frame.into_iter().collect());
+    }
+
+    load_clip_frames(
+        key,
+        shell,
+        #[cfg(not(windows))]
+        turns,
+        failed,
+    )
+}
+
+fn load_clip_frames(
+    key: &MediaKey,
+    shell: &dyn crate::shell::Shell,
+    #[cfg(not(windows))] turns: &DiskTurns,
+    failed: &Mutex<HashSet<ThumbKey>>,
+) -> Result<Vec<Thumbnail>, ()> {
+    #[cfg(windows)]
+    let _ = shell;
+    let thumb_key = key.thumb_key();
+    let count = key.video_thumbnail_count();
+    let cached_frames: Vec<Thumbnail> = (0..count)
+        .filter_map(|index| {
+            let percent = video_frame_percent(count, index.into());
+            thumb_cache().load(&key.thumb_key_at_video_percent(percent), || None)
+        })
+        .collect();
+    if cached_frames.len() == usize::from(count) {
+        return Ok(cached_frames);
+    }
+    #[cfg(not(windows))]
+    let turn = turns.turn(&key.path);
+    #[cfg(not(windows))]
+    let _turn = turn.as_ref().map(|turn| turn.lock());
+    #[cfg(windows)]
+    let made =
+        crate::thumb_host::video_thumbnails(&key.path, thumb_key.px.max(1), count).map_err(|_| ());
+    #[cfg(not(windows))]
+    let made = {
+        let mut frames = Vec::new();
+        let mut unavailable = false;
+        let mut incomplete = false;
+        for index in 0..count {
+            let percent = video_frame_percent(count, index.into());
+            match shell.video_thumbnail_at(&key.path, thumb_key.px.max(1), percent) {
+                Ok(Some(frame)) => frames.push(frame),
+                Ok(None) => {
+                    incomplete = true;
+                    break;
+                }
+                Err(error) => {
+                    log::info!(
+                        "video thumbnail unavailable for {}: {error}",
+                        key.path.display()
+                    );
+                    unavailable = true;
+                    incomplete = true;
+                    break;
+                }
+            }
+        }
+        if incomplete && count > 1 {
+            match shell.video_thumbnail_at(&key.path, thumb_key.px.max(1), 50) {
+                Ok(Some(frame)) => Ok(Some(vec![frame])),
+                Ok(None) if unavailable => Err(()),
+                Ok(None) => Ok(None),
+                Err(error) => {
+                    log::info!(
+                        "video thumbnail unavailable for {}: {error}",
+                        key.path.display()
+                    );
+                    Err(())
+                }
+            }
+        } else if frames.is_empty() && unavailable {
+            Err(())
+        } else {
+            Ok((!frames.is_empty()).then_some(frames))
+        }
+    };
+    let (mut frames, unavailable) = match made {
+        Ok(Some(frames)) => (frames, false),
+        Ok(None) => (Vec::new(), false),
+        Err(()) => (Vec::new(), true),
+    };
+    if frames.is_empty() {
+        frames = cached_frames;
+    }
+    if unavailable && frames.is_empty() {
+        return Err(());
+    }
+    if frames.is_empty() {
+        failed.lock().insert(thumb_key);
+        remember_no_preview(key);
+    }
+    for (index, frame) in frames.iter().enumerate() {
+        let percent = video_frame_percent(count, index);
+        let frame_key = key.thumb_key_at_video_percent(percent);
+        let _ = thumb_cache().load(&frame_key, || Some(frame.clone()));
+    }
+    Ok(frames)
 }
 
 impl MediaStore {
@@ -2007,39 +2179,14 @@ impl MediaStore {
     fn handle(&mut self, event: MediaEvent, cx: &mut Context<Self>) {
         match event {
             MediaEvent::Loaded(key, thumb) => {
-                self.net_read_ended(&key, cx);
-                // Tell the queue the result was taken (it's redone only if evicted and requested
-                // again).
-                match key.kind {
-                    MediaKind::Thumbnail | MediaKind::Preview => self.thumbs.acknowledge(&key),
-                    MediaKind::SystemIcon | MediaKind::FolderIcon | MediaKind::AppBadge => {
-                        self.icon_read(&key, cx);
-                    }
-                    MediaKind::Video => self.videos.acknowledge(&key),
-                    MediaKind::Cloud => self.clouds.acknowledge(&key),
-                    MediaKind::Pdf => self.pdfs.acknowledge(&key),
-                    MediaKind::FolderPictures => self.folder_pictures.acknowledge(&key),
-                    MediaKind::Device => self.devices.acknowledge(&key),
-                }
-                if key.kind == MediaKind::FolderIcon {
-                    // Its desktop.ini was read again and says otherwise now.
-                    self.known.remove(&key.path);
-                }
-                // A preview made while its photo's thumbnail came (from the cache) is no use.
-                let late = key.kind == MediaKind::Preview && self.decoded.contains(&key.photo());
-                // A cloud file without one is only set aside for a while (`media/cloud.rs`).
-                let aside = key.kind == MediaKind::Cloud && thumb.is_none();
-                if !late && !aside {
-                    self.drop_preview(&key, cx);
-                    self.insert(key, thumb);
-                    self.evict(cx);
-                }
+                self.handle_loaded(key, thumb.into_iter().collect(), cx);
             }
+            MediaEvent::VideoFrames(key, frames) => self.handle_loaded(key, frames, cx),
             MediaEvent::Known(key, kind) => {
                 self.icon_read(&key, cx);
                 self.known.insert(key.path.clone(), kind);
                 // No picture: not asked again until evicted, like a folder with no custom icon.
-                self.insert(key, None);
+                self.insert(key, Vec::new());
                 self.evict(cx);
             }
             MediaEvent::Unavailable(key) => {
@@ -2088,19 +2235,47 @@ impl MediaStore {
         cx.notify();
     }
 
-    fn insert(&mut self, key: MediaKey, thumb: Option<Thumbnail>) {
-        let image = thumb.and_then(to_render_image);
-        let pixels = image.as_deref().map_or(0, image_bytes);
+    fn handle_loaded(&mut self, key: MediaKey, frames: Vec<Thumbnail>, cx: &mut Context<Self>) {
+        self.net_read_ended(&key, cx);
+        match key.kind {
+            MediaKind::Thumbnail | MediaKind::Preview => self.thumbs.acknowledge(&key),
+            MediaKind::SystemIcon | MediaKind::FolderIcon | MediaKind::AppBadge => {
+                self.icon_read(&key, cx);
+            }
+            MediaKind::Video => self.videos.acknowledge(&key),
+            MediaKind::Cloud => self.clouds.acknowledge(&key),
+            MediaKind::Pdf => self.pdfs.acknowledge(&key),
+            MediaKind::FolderPictures => self.folder_pictures.acknowledge(&key),
+            MediaKind::Device => self.devices.acknowledge(&key),
+        }
+        if key.kind == MediaKind::FolderIcon {
+            self.known.remove(&key.path);
+        }
+        let late = key.kind == MediaKind::Preview && self.decoded.contains(&key.photo());
+        let aside = key.kind == MediaKind::Cloud && frames.is_empty();
+        if !late && !aside {
+            self.drop_preview(&key, cx);
+            self.insert(key, frames);
+            self.evict(cx);
+        }
+    }
+
+    fn insert(&mut self, key: MediaKey, frames: Vec<Thumbnail>) {
+        let images: Vec<Arc<RenderImage>> =
+            frames.into_iter().filter_map(to_render_image).collect();
+        let pixels = images.iter().map(|image| image_bytes(image)).sum();
         let preview = key.kind == MediaKind::Preview;
-        if preview && let Some(image) = &image {
+        if preview && let Some(image) = images.first() {
             PREVIEW_IMAGES.lock().insert(image.id);
         }
+        let images = (!images.is_empty()).then(|| Arc::from(images));
         // A copy made while one was already here (decoded in the frame while the loader made it
         // too) was never drawn: dropping it is enough.
-        if let Some(unused) = self.decoded.insert(key, image, pixels)
+        if let Some(unused) = self.decoded.insert(key, images, pixels)
             && preview
+            && let Some(image) = unused.first()
         {
-            PREVIEW_IMAGES.lock().remove(&unused.id);
+            PREVIEW_IMAGES.lock().remove(&image.id);
         }
     }
 
@@ -2143,7 +2318,7 @@ impl MediaStore {
             return;
         };
         if let Some(old) = self.decoded.remove(key) {
-            free_image(old, cx);
+            free_images(old, cx);
         }
         if read_before {
             self.stale_icons.insert(key.clone(), false);
@@ -2163,7 +2338,7 @@ impl MediaStore {
             ..key.clone()
         };
         if let Some(image) = self.decoded.remove(&preview) {
-            free_image(image, cx);
+            free_images(image, cx);
         }
     }
 
@@ -2192,7 +2367,7 @@ impl MediaStore {
             None => self.decoded.evict(keep),
         };
         for image in freed {
-            free_image(image, cx);
+            free_images(image, cx);
         }
     }
 
@@ -2233,7 +2408,7 @@ impl MediaStore {
     /// Used when the last window closes, and by tests.
     pub(crate) fn drop_decoded(&mut self, cx: &mut App) {
         for image in self.decoded.drain() {
-            free_image(image, cx);
+            free_images(image, cx);
         }
         self.known.clear();
         self.pins.clear();
@@ -2283,7 +2458,7 @@ impl MediaStore {
 
     /// Loaded image (`None` if failed or not loaded yet).
     pub(crate) fn get(&self, key: &MediaKey) -> Option<Arc<RenderImage>> {
-        self.decoded.image(key).cloned()
+        self.decoded.image(key)?.first().cloned()
     }
 
     /// Like [`Self::get`], but while a thumbnail isn't loaded at this size yet, the same file's
@@ -2298,8 +2473,15 @@ impl MediaStore {
 
     /// [`Self::get_or_nearby`], with what kind of picture it is.
     pub(crate) fn picture(&self, key: &MediaKey) -> Option<ItemPicture> {
+        let images = if self.decoded.contains(key) {
+            Arc::clone(self.decoded.image(key)?)
+        } else {
+            self.stand_in(key)
+                .and_then(|other| self.decoded.image(&other).cloned())?
+        };
         Some(ItemPicture {
-            image: self.get_or_nearby(key)?,
+            image: Arc::clone(images.first()?),
+            video_frames: key.is_video_clip().then(|| Arc::clone(&images)),
             own_icon: key.is_own_icon(),
         })
     }
@@ -2481,7 +2663,7 @@ impl MediaStore {
                 .and_then(|bytes| arke_core::thumb_cache::decode(&bytes))
             {
                 self.drop_preview(key, cx);
-                self.insert(key.clone(), Some(thumb));
+                self.insert(key.clone(), vec![thumb]);
                 self.decoded_in_frame = true;
             }
         }
@@ -2844,6 +3026,12 @@ fn free_image(image: Arc<RenderImage>, cx: &mut App) {
     drop_image_later(image, cx);
 }
 
+fn free_images(images: Arc<[Arc<RenderImage>]>, cx: &mut App) {
+    for image in images.iter() {
+        free_image(Arc::clone(image), cx);
+    }
+}
+
 #[cfg(test)]
 mod dark_mono_tests {
     use super::{MenuIcon, is_dark_mono};
@@ -3011,6 +3199,7 @@ mod icon_fit_tests {
             kind,
             px: 0,
             video_thumbnail_percent: 15,
+            video_thumbnail_count: 1,
         };
         assert_eq!(key(MediaKind::SystemIcon).with_icon_px(20).px, 20);
         assert_eq!(key(MediaKind::Thumbnail).with_icon_px(20).px, 0);
@@ -3176,6 +3365,7 @@ mod network_lane_tests {
             kind,
             px: 256,
             video_thumbnail_percent: 15,
+            video_thumbnail_count: 1,
         }
     }
 
@@ -3269,7 +3459,10 @@ mod svg_thumbnail_tests {
 
 #[cfg(test)]
 mod preview_tests {
-    use super::{MediaKey, MediaKind, with_previews};
+    use super::{
+        MediaKey, MediaKind, proportional_video_position, video_frame_index, video_frame_percent,
+        with_previews,
+    };
     use arke_core::{Entry, EntryKind};
     use std::path::Path;
 
@@ -3281,6 +3474,28 @@ mod preview_tests {
 
     /// A phone photo's size.
     const PHOTO: u64 = 7_000_000;
+
+    #[test]
+    fn proportional_frame_positions_and_hover_indices() {
+        assert_eq!(
+            (0..3)
+                .map(|index| video_frame_percent(3, index))
+                .collect::<Vec<_>>(),
+            [25, 50, 75]
+        );
+        assert_eq!(video_frame_percent(1, 0), 50);
+        assert_eq!(video_frame_index(0., 100., 3), 0);
+        assert_eq!(video_frame_index(34., 100., 3), 1);
+        assert_eq!(video_frame_index(100., 100., 3), 2);
+        assert_eq!(video_frame_index(0., 0., 3), 0);
+        assert_eq!(
+            (0..3)
+                .map(|index| proportional_video_position(120., 3, index))
+                .collect::<Vec<_>>(),
+            [30., 60., 90.]
+        );
+        assert_eq!(proportional_video_position(120., 1, 0), 60.);
+    }
 
     /// Only a big JPEG's thumbnail bigger than its EXIF preview has the preview stand in; at the
     /// sizes the preview covers it is the thumbnail itself, from one short read.

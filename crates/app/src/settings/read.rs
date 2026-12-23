@@ -59,6 +59,12 @@ fn video_thumbnail_percent(value: Value) -> serde_json::Result<u8> {
     Ok(percent.min(95) as u8)
 }
 
+fn read_video_thumbnail_count(value: Value) -> serde_json::Result<u8> {
+    let count = u64::deserialize(value)
+        .map_err(|err| serde_json::Error::custom(format_args!("video_thumbnail_count: {err}")))?;
+    Ok(count.clamp(1, 5) as u8)
+}
+
 impl<'de> Deserialize<'de> for Settings {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         from_keys(Map::deserialize(deserializer)?).map_err(D::Error::custom)
@@ -71,6 +77,7 @@ macro_rules! settings {
     (
         plain: $($plain:ident)*;
         custom: $($custom:ident)*;
+        count: $($count:ident)*;
         lenient: $($lenient:ident)*;
         sections: $($sections:ident)*;
         keys: $($list:ident)*;
@@ -81,13 +88,14 @@ macro_rules! settings {
             let Settings {
                 version,
                 other,
-                $($plain,)* $($custom,)* $($lenient,)* $($sections,)* $($list,)*
+                $($plain,)* $($custom,)* $($count,)* $($lenient,)* $($sections,)* $($list,)*
             } = &mut settings;
             // New settings are of this version; a file without one is from before versions.
             *version = 0;
             plain(&mut keys, "version", version)?;
             $(plain(&mut keys, stringify!($plain), $plain)?;)*
             $(with(&mut keys, stringify!($custom), $custom, video_thumbnail_percent)?;)*
+            $(with(&mut keys, stringify!($count), $count, read_video_thumbnail_count)?;)*
             $(lenient(&mut keys, stringify!($lenient), $lenient)?;)*
             $(with(&mut keys, stringify!($sections), $sections, known_sections)?;)*
             $(with(&mut keys, stringify!($list), $list, string_list)?;)*
@@ -136,6 +144,8 @@ settings! {
         onboarding_done onboarding_offered;
     custom:
         video_thumbnail_percent;
+    count:
+        video_thumbnail_count;
     lenient:
         tab_layout tab_strip_place new_tab last_tab density search_default theme dark_shade accent
         tint material copy_path_style start_location sort_by folders default_view nav_scope
@@ -163,5 +173,19 @@ mod tests {
         let high: Settings =
             serde_json::from_str(r#"{"video_thumbnail_percent":255}"#).expect("u8 is valid");
         assert_eq!(high.video_thumbnail_percent, 95);
+    }
+
+    #[test]
+    fn video_thumbnail_count_defaults_and_clamps() {
+        let defaults: Settings = serde_json::from_str("{}").expect("default settings");
+        assert_eq!(defaults.video_thumbnail_count, 3);
+
+        let low: Settings =
+            serde_json::from_str(r#"{"video_thumbnail_count":0}"#).expect("count clamps low");
+        assert_eq!(low.video_thumbnail_count, 1);
+
+        let high: Settings =
+            serde_json::from_str(r#"{"video_thumbnail_count":255}"#).expect("count clamps high");
+        assert_eq!(high.video_thumbnail_count, 5);
     }
 }

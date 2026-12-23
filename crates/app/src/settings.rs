@@ -1133,6 +1133,8 @@ pub(crate) struct Settings {
     pub(crate) show_thumbnails: bool,
     /// Where video thumbnails take their frame from, in percent of the video's duration.
     pub(crate) video_thumbnail_percent: u8,
+    /// Number of frames extracted for video hover previews.
+    pub(crate) video_thumbnail_count: u8,
     /// Thumbnails on network locations too (shares and mapped drives; never SFTP, WebDAV, FTP or
     /// phones). Reads the files from the server, through the network lane (`media.rs`). On by
     /// default since settings version 4 ([`Settings::migrate_to_4`] switched it on once for older
@@ -1437,6 +1439,7 @@ impl Default for Settings {
             show_extensions: true,
             show_thumbnails: true,
             video_thumbnail_percent: 15,
+            video_thumbnail_count: 3,
             network_thumbnails: true,
             sort_by: SortBy::default(),
             sort_descending: false,
