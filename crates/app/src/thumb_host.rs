@@ -220,7 +220,8 @@ const VIDEO_FRAME_CACHE_MAX: usize = 64;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct VideoFrameKey {
     path: PathBuf,
-    modified: SystemTime,
+    modified: Option<SystemTime>,
+    size: Option<u64>,
     percent: u8,
 }
 
@@ -230,31 +231,27 @@ static VIDEO_FRAMES: OnceLock<Mutex<HashMap<VideoFrameKey, Thumbnail>>> = OnceLo
 #[cfg(not(test))]
 fn ffmpeg_video_thumbnail(path: &Path, max_side: u32, percent: u8) -> Option<Thumbnail> {
     let percent = percent.min(95);
-    let key = std::fs::metadata(path)
-        .ok()
-        .and_then(|metadata| metadata.modified().ok())
-        .map(|modified| VideoFrameKey {
-            path: path.to_path_buf(),
-            modified,
-            percent,
-        });
+    let metadata = std::fs::metadata(path).ok();
+    let key = VideoFrameKey {
+        path: path.to_path_buf(),
+        modified: metadata
+            .as_ref()
+            .and_then(|metadata| metadata.modified().ok()),
+        size: metadata.map(|metadata| metadata.len()),
+        percent,
+    };
     let mut frames = VIDEO_FRAMES.get_or_init(Mutex::default).lock();
-    let frame = key
-        .as_ref()
-        .and_then(|key| frames.get(key))
-        .cloned()
-        .or_else(|| {
-            let frame = ffmpeg_video_frame(path, VIDEO_FRAME_SIZE, percent)?;
-            if let Some(key) = key {
-                frames
-                    .retain(|cached, _| cached.path != key.path || cached.modified == key.modified);
-                if frames.len() >= VIDEO_FRAME_CACHE_MAX {
-                    frames.clear();
-                }
-                frames.insert(key, frame.clone());
-            }
-            Some(frame)
-        })?;
+    let frame = frames.get(&key).cloned().or_else(|| {
+        let frame = ffmpeg_video_frame(path, VIDEO_FRAME_SIZE, percent)?;
+        frames.retain(|cached, _| {
+            cached.path != key.path || (cached.modified == key.modified && cached.size == key.size)
+        });
+        if frames.len() >= VIDEO_FRAME_CACHE_MAX {
+            frames.clear();
+        }
+        frames.insert(key, frame.clone());
+        Some(frame)
+    })?;
     fit_video_thumbnail(frame, max_side)
 }
 
