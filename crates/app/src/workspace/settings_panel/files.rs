@@ -369,7 +369,7 @@ impl SettingsPanel {
         cx: &mut Context<Self>,
     ) {
         let raw = input.read(cx).committed_text();
-        let finalize = matches!(event, InputEvent::Confirm | InputEvent::Blur);
+        let finalize = matches!(event, InputEvent::Confirm);
         let text = if finalize {
             normalize_video_thumbnail_percentages(&raw)
         } else {

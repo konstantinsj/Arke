@@ -61,7 +61,7 @@ fn name_room() -> Pixels {
 /// How big a program's or a shortcut's own icon is on a tile `w` by `h` where other icons are
 /// `icon` wide (#2315): what its name leaves of the tile, up to the picture of the largest tile in
 /// the icons view, which is as big as an icon file's icons get.
-fn own_icon((w, h): (f32, f32), icon: Pixels) -> Pixels {
+fn own_icon((w, _h): (f32, f32), icon: Pixels) -> Pixels {
     let room = px(h) - name_room() - theme::s_8();
     let largest = crate::explorer::IconSize::LARGEST.tile().image;
     room.min(px(w) - theme::s_16()).min(largest).max(icon)
@@ -485,7 +485,12 @@ impl Explorer {
             )
         };
         let arrow = picture.and_then(|_| decor.arrow_on_picture(icon));
-        let play = (state.video && picture.is_some()).then(play_mark);
+        let play = (state.video && picture.is_some()).then(|| {
+            decor
+                .video_resolution()
+                .map(video_resolution_badge)
+                .unwrap_or_else(play_mark)
+        });
         let corner = self.corner_marks(ix, entry, decor);
         let check = self.tile_check(ix, state.selected, cx);
         let ime_anchor =
@@ -494,6 +499,9 @@ impl Explorer {
         let frame_indicator = scrub
             .hovered
             .then(|| super::decor::video_frame_indicator(decor.video_frame_count(), video_frame))
+            .flatten();
+        let duration = (state.video && (scrub.hovered || self.photos.hovered == Some(ix)))
+            .then(|| decor.video_duration().map(video_duration_badge))
             .flatten();
         let is_photo = file_kind(entry) == FileKind::Image || state.video;
         let resizing = self
@@ -533,6 +541,7 @@ impl Explorer {
             ))
             .children(frame_indicator)
             .children(arrow)
+            .children(duration)
             .children(selection)
             .children(caption)
             .children(play)
@@ -1053,7 +1062,7 @@ fn photo_tile_body(
 /// A folder cover fills its Photos tile; wide wraparound covers pan from front to back on hover.
 fn dvd_cover_body(
     cover: FolderCover,
-    (w, h): (f32, f32),
+    (w, _h): (f32, f32),
     ix: usize,
     pan: bool,
     caption: AnyElement,
@@ -1076,7 +1085,6 @@ fn dvd_cover_body(
         .px(px(gap_half))
         .pt(px(gap_half))
         .pb(theme::s_6())
-
         .child(
             div()
                 .debug_selector(|| "dvd-folder-cover".to_owned())
@@ -1218,6 +1226,50 @@ fn play_mark() -> AnyElement {
                 .size(theme::s_12())
                 .text_color(theme::text()),
         )
+        .into_any_element()
+}
+
+fn video_resolution_badge(resolution: &str) -> AnyElement {
+    let accent = match resolution {
+        "4K" => theme::video_badge_gold(),
+        "1080p" => theme::video_ink(),
+        "720p" => theme::video_ink_muted(),
+        _ => theme::text_subtle_raised(),
+    };
+    div()
+        .debug_selector(|| "video-badge".to_owned())
+        .absolute()
+        .right(theme::s_6())
+        .bottom(theme::s_6())
+        .px(px(6.))
+        .py(px(3.))
+        .rounded(theme::r_4())
+        .border_1()
+        .border_color(accent)
+        .bg(theme::video_scrim())
+        .text_size(theme::fs_12())
+        .font_weight(theme::FW_STRONG)
+        .text_color(accent)
+        .shadow(theme::elev_tooltip())
+        .child(resolution.to_owned())
+        .into_any_element()
+}
+
+fn video_duration_badge(duration: String) -> AnyElement {
+    div()
+        .absolute()
+        .top(px(14.))
+        .right(theme::s_6())
+        .px(px(6.))
+        .py(px(3.))
+        .rounded(theme::r_4())
+        .border_1()
+        .border_color(theme::video_ink_muted())
+        .bg(theme::video_scrim())
+        .text_size(theme::fs_12())
+        .text_color(theme::video_ink())
+        .shadow(theme::elev_tooltip())
+        .child(duration)
         .into_any_element()
 }
 
