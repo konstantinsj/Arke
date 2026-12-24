@@ -63,6 +63,15 @@ struct Stamp {
     asked: u64,
 }
 
+/// What can change the sizes of the folder's loaded entries, independent of the selection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ListStamp {
+    generation: Gen,
+    version: u64,
+    sizes: Option<u64>,
+    asked: u64,
+}
+
 /// The cached totals.
 struct Cached {
     /// The list on screen they were taken from: the folder, filter results or the expanded tree
@@ -75,8 +84,20 @@ struct Cached {
     kinds: Option<(u32, String, KindCounts)>,
 }
 
+struct FolderSizeTotal {
+    list: ListOf,
+    stamp: ListStamp,
+    size: Option<u64>,
+}
+
 impl Cached {
     fn matches(&self, list: &Arc<Vec<Entry>>, stamp: Stamp) -> bool {
+        self.list.is(list) && self.stamp == stamp
+    }
+}
+
+impl FolderSizeTotal {
+    fn matches(&self, list: &Arc<Vec<Entry>>, stamp: ListStamp) -> bool {
         self.list.is(list) && self.stamp == stamp
     }
 }
@@ -84,12 +105,16 @@ impl Cached {
 /// The last selection totals computed, kept on the [`Explorer`]. Drawing reads it through
 /// `&self`, hence the `RefCell`.
 #[derive(Default)]
-pub(crate) struct TotalsCache(RefCell<Option<Cached>>);
+pub(crate) struct TotalsCache {
+    selected: RefCell<Option<Cached>>,
+    folder_size: RefCell<Option<FolderSizeTotal>>,
+}
 
 impl TotalsCache {
     /// Forgets the totals (`fresh.rs`); the next draw adds them up again.
     pub(super) fn forget(&self) {
-        self.0.borrow_mut().take();
+        self.selected.borrow_mut().take();
+        self.folder_size.borrow_mut().take();
     }
 }
 
@@ -112,7 +137,7 @@ impl Explorer {
         };
         if let Some(cached) = self
             .sel_totals
-            .0
+            .selected
             .borrow()
             .as_ref()
             .filter(|c| c.matches(&list, stamp))
@@ -120,7 +145,7 @@ impl Explorer {
             return Some(Rc::clone(&cached.totals));
         }
         let totals = Rc::new(self.add_up(&list));
-        *self.sel_totals.0.borrow_mut() = Some(Cached {
+        *self.sel_totals.selected.borrow_mut() = Some(Cached {
             list: ListOf::new(&list),
             stamp,
             totals: Rc::clone(&totals),
@@ -139,7 +164,7 @@ impl Explorer {
         let locale = rust_i18n::locale().to_string();
         if let Some((_, _, kinds)) = self
             .sel_totals
-            .0
+            .selected
             .borrow()
             .as_ref()
             .and_then(|c| c.kinds.as_ref())
@@ -149,10 +174,56 @@ impl Explorer {
         }
         let list = self.view()?;
         let kinds = kind_counts(list.iter().filter(|e| self.selection.contains(&e.name)));
-        if let Some(cached) = self.sel_totals.0.borrow_mut().as_mut() {
+        if let Some(cached) = self.sel_totals.selected.borrow_mut().as_mut() {
             cached.kinds = Some((names, locale, Rc::clone(&kinds)));
         }
         Some(kinds)
+    }
+
+    /// Total size of the folder's loaded entries, using only sizes already in memory.
+    pub(crate) fn folder_size_total(&self) -> Option<u64> {
+        if self.show_loading {
+            return None;
+        }
+        let model = self.model.as_ref()?;
+        let list = Arc::clone(&model.entries);
+        let stamp = ListStamp {
+            generation: model.generation,
+            version: model.version,
+            sizes: self.folder_sizes.revision(),
+            asked: self.asked_sizes.revision(),
+        };
+        if let Some(cached) = self
+            .sel_totals
+            .folder_size
+            .borrow()
+            .as_ref()
+            .filter(|cached| cached.matches(&list, stamp))
+        {
+            return cached.size;
+        }
+
+        let (mut bytes, mut any_size) = (0, false);
+        for entry in list.iter() {
+            if entry.is_dir_like() {
+                if let FolderSize::Known {
+                    bytes: folder_bytes,
+                    ..
+                } = self.folder_size(&entry.name)
+                {
+                    add_size(&mut bytes, &mut any_size, folder_bytes);
+                }
+            } else {
+                add_size(&mut bytes, &mut any_size, entry.size);
+            }
+        }
+        let size = any_size.then_some(bytes);
+        *self.sel_totals.folder_size.borrow_mut() = Some(FolderSizeTotal {
+            list: ListOf::new(&list),
+            stamp,
+            size,
+        });
+        size
     }
 
     /// One pass over `list` for [`Self::selection_totals`].
@@ -175,8 +246,7 @@ impl Explorer {
                 }
                 match folder {
                     FolderSize::Known { bytes, .. } => {
-                        size += bytes;
-                        any_size = true;
+                        add_size(&mut size, &mut any_size, bytes);
                     }
                     FolderSize::Unknown if self.may_ask_size(&entry.name) => {
                         totals.unsized_dirs += 1;
@@ -186,8 +256,7 @@ impl Explorer {
                 }
             } else {
                 totals.files += 1;
-                size += entry.size;
-                any_size = true;
+                add_size(&mut size, &mut any_size, entry.size);
             }
             if let Some(time) = entry.modified {
                 totals.modified = Some(match totals.modified {
@@ -200,6 +269,11 @@ impl Explorer {
         totals.size = any_size.then_some(size);
         totals
     }
+}
+
+fn add_size(total: &mut u64, any_size: &mut bool, bytes: u64) {
+    *total += bytes;
+    *any_size = true;
 }
 
 /// Counts by type, largest first (ties by label).
