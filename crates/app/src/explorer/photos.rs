@@ -1002,7 +1002,7 @@ impl Explorer {
                         .is_some_and(Option::is_some)
                 })
         {
-            return (5.0 / 8.2, false);
+            return (5.0 / 7.75, false);
         }
         if let Some(aspect) = self.photo_meta(entry).and_then(|m| m.aspect()) {
             let shape = layout::tile_aspect(Some(aspect), UNKNOWN_PICTURE);
