@@ -1060,6 +1060,7 @@ fn dvd_cover_body(
     selection: AnyElement,
 ) -> AnyElement {
     let gap_half = 9.0;
+    let cover_w = (w - gap_half * 2.0).max(0.0);
     let cover_h = cover_w * (7.0 / 5.0);
     let image_size = cover.front.size(0);
     let is_wide = image_size.width.0 > image_size.height.0;
