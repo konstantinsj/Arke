@@ -485,7 +485,7 @@ impl Explorer {
             )
         };
         let arrow = picture.and_then(|_| decor.arrow_on_picture(icon));
-        let play = (state.video && picture.is_some()).then(|| {
+        let play = state.video.then(|| {
             decor
                 .video_resolution()
                 .map(video_resolution_badge)
@@ -541,9 +541,9 @@ impl Explorer {
             ))
             .children(frame_indicator)
             .children(arrow)
-            .children(duration)
             .children(selection)
             .children(caption)
+            .children(duration)
             .children(play)
             // Last: GPUI paints in order, so they cover the picture (#746).
             .children(check)
@@ -1230,11 +1230,11 @@ fn play_mark() -> AnyElement {
 }
 
 fn video_resolution_badge(resolution: &str) -> AnyElement {
-    let accent = match resolution {
-        "4K" => theme::video_badge_gold(),
-        "1080p" => theme::video_ink(),
-        "720p" => theme::video_ink_muted(),
-        _ => theme::text_subtle_raised(),
+    let (text, border) = match resolution {
+        "4K" => (theme::video_badge_gold(), theme::video_badge_gold()),
+        "1080p" => (theme::video_ink(), theme::video_ink_muted()),
+        "720p" => (theme::video_ink_muted(), theme::video_ink_muted()),
+        _ => (theme::text_subtle_raised(), theme::video_ink_muted()),
     };
     div()
         .debug_selector(|| "video-badge".to_owned())
@@ -1245,11 +1245,11 @@ fn video_resolution_badge(resolution: &str) -> AnyElement {
         .py(px(3.))
         .rounded(theme::r_4())
         .border_1()
-        .border_color(accent)
+        .border_color(border)
         .bg(theme::video_scrim())
         .text_size(theme::fs_12())
         .font_weight(theme::FW_STRONG)
-        .text_color(accent)
+        .text_color(text)
         .shadow(theme::elev_tooltip())
         .child(resolution.to_owned())
         .into_any_element()

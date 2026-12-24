@@ -543,7 +543,20 @@ impl Decoration {
 
     pub(super) fn video_resolution(&self) -> Option<&'static str> {
         let (width, height) = self.video_metadata?.0?;
-        Some(match width.min(height) {
+        video_resolution_label(width, height)
+    }
+
+    pub(super) fn video_duration(&self) -> Option<String> {
+        let duration = self.video_metadata?.1?;
+        Some(format_video_duration(duration))
+    }
+
+    pub(super) fn video_frame(&self, index: usize) -> Option<&Arc<RenderImage>> {
+        self.video_frames.as_ref()?.get(index)
+    }
+
+    fn video_resolution_label(width: u32, height: u32) -> Option<&'static str> {
+        (width > 0 && height > 0).then(|| match width.min(height) {
             2160.. => "4K",
             1080.. => "1080p",
             720.. => "720p",
@@ -552,21 +565,16 @@ impl Decoration {
         })
     }
 
-    pub(super) fn video_duration(&self) -> Option<String> {
-        let duration = self.video_metadata?.1?;
+    fn format_video_duration(duration: f64) -> String {
         let seconds = duration.round() as u64;
         let hours = seconds / 3600;
         let minutes = (seconds % 3600) / 60;
         let seconds = seconds % 60;
-        Some(if hours > 0 {
+        if hours > 0 {
             format!("{hours}:{minutes:02}:{seconds:02}")
         } else {
             format!("{minutes:02}:{seconds:02}")
-        })
-    }
-
-    pub(super) fn video_frame(&self, index: usize) -> Option<&Arc<RenderImage>> {
-        self.video_frames.as_ref()?.get(index)
+        }
     }
 
     /// The item's icon, `icon` wide, or its thumbnail, `image` wide, on a display scaled by
@@ -695,6 +703,32 @@ impl Decoration {
                 .bg(theme::overlay())
                 .shadow(theme::elev_tooltip()),
         )
+    }
+}
+
+#[cfg(test)]
+mod video_metadata_tests {
+    use super::Decoration;
+
+    #[test]
+    fn resolution_uses_the_shorter_side() {
+        assert_eq!(Decoration::video_resolution_label(3840, 2160), Some("4K"));
+        assert_eq!(
+            Decoration::video_resolution_label(1920, 1080),
+            Some("1080p")
+        );
+        assert_eq!(Decoration::video_resolution_label(1280, 720), Some("720p"));
+        assert_eq!(Decoration::video_resolution_label(960, 540), Some("540p"));
+        assert_eq!(Decoration::video_resolution_label(720, 1280), Some("720p"));
+        assert_eq!(Decoration::video_resolution_label(480, 854), Some("LQ"));
+        assert_eq!(Decoration::video_resolution_label(0, 0), None);
+    }
+
+    #[test]
+    fn duration_uses_minute_and_hour_formats() {
+        assert_eq!(Decoration::format_video_duration(61.0), "01:01");
+        assert_eq!(Decoration::format_video_duration(3599.0), "59:59");
+        assert_eq!(Decoration::format_video_duration(3600.0), "1:00:00");
     }
 }
 

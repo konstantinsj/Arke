@@ -182,9 +182,9 @@ pub(crate) fn is_preview(image: &RenderImage) -> bool {
     !previews.is_empty() && previews.contains(&image.id)
 }
 
-/// What a view draws for an item once it is loaded.
 pub(crate) type VideoMetadata = (Option<(u32, u32)>, Option<f64>);
 
+/// What a view draws for an item once it is loaded.
 #[derive(Clone)]
 pub(crate) struct ItemPicture {
     pub(crate) image: Arc<RenderImage>,
@@ -1784,6 +1784,7 @@ fn load_clip_frames(
             thumb_cache().load(&key.thumb_key_at_video_percent(*percent), || None)
         })
         .collect();
+    #[cfg(not(windows))]
     if cached_frames.len() == percentages.len() {
         return Ok((cached_frames, (None, None)));
     }
@@ -2466,7 +2467,6 @@ impl MediaStore {
             free_images(image, cx);
         }
         self.known.clear();
-        self.video_metadata.clear();
         self.pins.clear();
         self.decoded_in_frame = false;
     }
