@@ -95,7 +95,7 @@ pub(crate) struct PhotoWall {
     folder_cover_hover: Cell<Option<(usize, Instant)>>,
     /// Bounds gliding to their new positions after a custom size change.
     pub(super) reflow: RefCell<PhotoReflow>,
-    /// Shallow image-only covers for folders in Photos, keyed by their path and modification time.
+    /// DVD covers for folders containing videos in Photos, keyed by path and modification time.
     pub(super) folder_covers: RefCell<FolderCovers>,
 }
 
@@ -161,6 +161,18 @@ fn folder_cover_to_render_image(rgba: image::RgbaImage) -> Option<Arc<RenderImag
 }
 
 fn select_folder_cover(entries: impl IntoIterator<Item = Entry>) -> Option<Entry> {
+    let entries: Vec<Entry> = entries.into_iter().collect();
+    let has_video = entries.iter().any(|entry| {
+        entry.kind == arke_core::EntryKind::File
+            && matches!(
+                arke_core::filetype::file_kind(entry),
+                arke_core::filetype::FileKind::Video
+            )
+    });
+    if !has_video {
+        return None;
+    }
+
     let mut images: Vec<Entry> = entries
         .into_iter()
         .filter(|entry| matches!(entry.kind, arke_core::EntryKind::File))
@@ -1383,6 +1395,10 @@ impl Explorer {
         if hovered {
             let started = Instant::now();
             self.photos.folder_cover_hover.set(Some((ix, started)));
+            if self.photos.folder_cover_pan.get() == Some(ix) {
+                self.photos.folder_cover_pan.set(None);
+                cx.notify();
+            }
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let _ = this.update(cx, |this, cx| {
@@ -1393,15 +1409,22 @@ impl Explorer {
                 });
             })
             .detach();
-        } else if self
-            .photos
-            .folder_cover_hover
-            .get()
-            .is_some_and(|(hovered_ix, _)| hovered_ix == ix)
-        {
-            self.photos.folder_cover_hover.set(None);
-            self.photos.folder_cover_pan.set(None);
-            cx.notify();
+        } else {
+            let reset_hover = self
+                .photos
+                .folder_cover_hover
+                .get()
+                .is_some_and(|(hovered_ix, _)| hovered_ix == ix);
+            if reset_hover {
+                self.photos.folder_cover_hover.set(None);
+            }
+            let reset_pan = self.photos.folder_cover_pan.get() == Some(ix);
+            if reset_pan {
+                self.photos.folder_cover_pan.set(None);
+            }
+            if reset_hover || reset_pan {
+                cx.notify();
+            }
         }
     }
 
@@ -1498,6 +1521,11 @@ mod folder_cover_tests {
             Some("alpha.JPG".to_owned())
         );
         assert!(select_folder_cover([file("movie.mp4")]).is_none());
+    }
+
+    #[test]
+    fn image_only_folders_do_not_get_dvd_covers() {
+        assert!(select_folder_cover([file("cover.jpg"), file("photo.png")]).is_none());
     }
 
     #[test]

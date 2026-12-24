@@ -1038,8 +1038,6 @@ fn dvd_cover_body(
     let image_width = image_size.width.0 as f32;
     let image_height = image_size.height.0 as f32;
     let crop_width = (case_h * image_width / image_height - case_w).max(0.);
-    let spine = theme::blend(theme::text(), theme::surface(), 0.72);
-    let lip = theme::blend(theme::surface(), theme::text(), 0.16);
 
     let mut case = div()
         .debug_selector(|| "dvd-folder-cover".to_owned())
@@ -1048,25 +1046,18 @@ fn dvd_cover_body(
         .h(px(case_h))
         .flex_none()
         .overflow_hidden()
-        .rounded(theme::r_4())
-        .border_1()
-        .border_color(theme::line());
+        .rounded(theme::r_photo());
     if is_wide {
         case.interactivity().on_hover(on_hover);
     }
     let case = case
-        .bg(theme::surface())
-        .shadow(theme::elev_1())
-        .group_hover(group.clone(), |d| {
-            d.border_color(theme::signal_line()).shadow(theme::elev_2())
-        })
         .child(if is_wide {
             img(image)
                 .absolute()
                 .top_0()
                 .h_full()
                 .w(px(case_h * image_width / image_height))
-                .object_fit(ObjectFit::Fill)
+                .object_fit(ObjectFit::Cover)
                 .with_spring(
                     format!("dvd-cover-pan-{ix}"),
                     SpringAnimation::new(SpringConfig::new(220., 30., 1.)).to(if pan {
@@ -1086,33 +1077,7 @@ fn dvd_cover_body(
                 .object_fit(ObjectFit::Cover)
                 .into_any_element()
         })
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left_0()
-                .w(px(2.))
-                .bg(spine),
-        )
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .left(px(2.))
-                .bottom_0()
-                .w(px(1.))
-                .bg(theme::blend(theme::surface(), theme::clear(), 0.5)),
-        )
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .h(px(3.))
-                .bg(lip),
-        );
+        .child(folder_mark());
 
     div()
         .size_full()
@@ -1182,6 +1147,29 @@ fn play_mark() -> AnyElement {
         .child(
             svg()
                 .path(Icon::PlayBadge.path())
+                .size(theme::s_12())
+                .text_color(theme::text()),
+        )
+        .into_any_element()
+}
+
+/// A small folder mark on an image-backed folder cover.
+fn folder_mark() -> AnyElement {
+    div()
+        .debug_selector(|| "folder-badge".to_owned())
+        .absolute()
+        .right(theme::s_6())
+        .bottom(theme::s_6())
+        .size(theme::s_24())
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(theme::R_FULL)
+        .bg(theme::overlay())
+        .shadow(theme::elev_tooltip())
+        .child(
+            svg()
+                .path(Icon::Folder.path())
                 .size(theme::s_12())
                 .text_color(theme::text()),
         )
