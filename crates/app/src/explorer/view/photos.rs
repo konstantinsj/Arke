@@ -427,18 +427,13 @@ impl Explorer {
             .filter(|image| is_picture(image, icon, scale));
         let pictured =
             picture.is_some() || awaits_picture(file_kind(entry) == FileKind::Image, state.unread);
+        let has_folder_cover = folder_cover.is_some();
+        let folder_cover_wide = folder_cover.as_ref().is_some_and(|cover| {
+            let size = cover.size(0);
+            size.width.0 > size.height.0
+        });
         let body = if let Some(cover) = folder_cover {
-            let on_hover = cx.listener(move |this, hovered: &bool, _, cx| {
-                this.dvd_cover_hovered(ix, *hovered, cx);
-            });
-            dvd_cover_body(
-                cover,
-                state.size,
-                &group,
-                ix,
-                state.pan_folder_cover,
-                on_hover,
-            )
+            dvd_cover_body(cover, state.size, ix, state.pan_folder_cover)
         } else {
             photo_tile_body(ix, entry, decor, state, (icon, scale), (picture, pictured))
         };
@@ -473,6 +468,7 @@ impl Explorer {
             .hovered
             .then(|| super::decor::video_frame_indicator(decor.video_frame_count(), video_frame))
             .flatten();
+        let folder_badge = has_folder_cover.then(folder_cover_badge);
         let is_photo = file_kind(entry) == FileKind::Image || state.video;
         let resizing = self
             .photos
@@ -485,7 +481,12 @@ impl Explorer {
                 self.photo_resize_handle(ix, Arc::clone(&entry.name), resize_scale, cx)
                     .into_any_element()
             });
-        Self::photo_tile_events(ix, Self::item_events(ix, place, cx), cx)
+        Self::photo_tile_events(
+            ix,
+            Self::item_events(ix, place, cx),
+            folder_cover_wide,
+            cx,
+        )
             .debug_selector(move || format!("photo-{ix}"))
             .a11y_item(ix, state.selected, self.cursor == Some(ix), || {
                 self.item_a11y_label(entry)
@@ -509,6 +510,7 @@ impl Explorer {
             .child(selection_layer(state, radius, &group))
             .children(caption)
             .children(play)
+            .children(folder_badge)
             // Last: GPUI paints in order, so they cover the picture (#746).
             .children(check)
             .children(corner)
@@ -519,10 +521,14 @@ impl Explorer {
     fn photo_tile_events(
         ix: usize,
         tile: gpui::Stateful<gpui::Div>,
+        folder_cover_wide: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         tile.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
             this.photo_hovered(ix, *hovered, cx);
+            if folder_cover_wide {
+                this.dvd_cover_hovered(ix, *hovered, cx);
+            }
         }))
     }
 
@@ -1019,45 +1025,31 @@ fn photo_tile_body(
     }
 }
 
-/// A folder cover in the Photos wall: a portrait image framed as a DVD keep-case, above its name.
+/// A folder cover fills its Photos tile; wide wraparound covers pan from front to back on hover.
 fn dvd_cover_body(
     image: Arc<RenderImage>,
     (w, h): (f32, f32),
-    group: &SharedString,
     ix: usize,
     pan: bool,
-    on_hover: impl Fn(&bool, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
-    let name_room_height = f32::from(name_room());
-    let available_w = w.max(0.);
-    let available_h = (h - name_room_height).max(0.);
-    let case_h = available_h.min(available_w * (7. / 5.));
-    let case_w = case_h * (5. / 7.);
     let image_size = image.size(0);
     let is_wide = image_size.width.0 > image_size.height.0;
     let image_width = image_size.width.0 as f32;
     let image_height = image_size.height.0 as f32;
-    let crop_width = (case_h * image_width / image_height - case_w).max(0.);
-
-    let mut case = div()
+    let crop_width = (h * image_width / image_height - w).max(0.);
+    div()
         .debug_selector(|| "dvd-folder-cover".to_owned())
         .relative()
-        .w(px(case_w))
-        .h(px(case_h))
-        .flex_none()
+        .size_full()
         .overflow_hidden()
-        .rounded(theme::r_photo());
-    if is_wide {
-        case.interactivity().on_hover(on_hover);
-    }
-    let case = case
+        .rounded(theme::r_photo())
         .child(if is_wide {
             img(image)
                 .absolute()
                 .top_0()
                 .h_full()
-                .w(px(case_h * image_width / image_height))
-                .object_fit(ObjectFit::Cover)
+                .w(px(h * image_width / image_height))
+                .object_fit(ObjectFit::Fill)
                 .with_spring(
                     format!("dvd-cover-pan-{ix}"),
                     SpringAnimation::new(SpringConfig::new(220., 30., 1.)).to(if pan {
@@ -1077,15 +1069,6 @@ fn dvd_cover_body(
                 .object_fit(ObjectFit::Cover)
                 .into_any_element()
         })
-        .child(folder_mark());
-
-    div()
-        .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .pb(px(name_room_height))
-        .child(case)
         .into_any_element()
 }
 
@@ -1153,10 +1136,10 @@ fn play_mark() -> AnyElement {
         .into_any_element()
 }
 
-/// A small folder mark on an image-backed folder cover.
-fn folder_mark() -> AnyElement {
+/// The folder mark on a cover tile, styled like the video mark.
+fn folder_cover_badge() -> AnyElement {
     div()
-        .debug_selector(|| "folder-badge".to_owned())
+        .debug_selector(|| "folder-cover-badge".to_owned())
         .absolute()
         .right(theme::s_6())
         .bottom(theme::s_6())

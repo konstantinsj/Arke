@@ -93,6 +93,8 @@ pub(crate) struct PhotoWall {
     pub(super) folder_cover_pan: Cell<Option<usize>>,
     /// The cover and start time of the current wide-cover hover.
     folder_cover_hover: Cell<Option<(usize, Instant)>>,
+    /// Counts resolved folder covers, so the wall is laid out again when one arrives.
+    folder_cover_revision: Cell<u64>,
     /// Bounds gliding to their new positions after a custom size change.
     pub(super) reflow: RefCell<PhotoReflow>,
     /// DVD covers for folders containing videos in Photos, keyed by path and modification time.
@@ -131,8 +133,14 @@ impl Explorer {
             let _ = this.update(cx, |this, cx| {
                 let mut covers = this.photos.folder_covers.borrow_mut();
                 covers.pending.remove(&key);
+                let resolved = image.is_some();
                 covers.images.insert(key, image);
                 drop(covers);
+                if resolved {
+                    this.photos
+                        .folder_cover_revision
+                        .set(this.photos.folder_cover_revision.get() + 1);
+                }
                 cx.notify();
             });
         })
@@ -149,7 +157,7 @@ fn resolve_folder_cover(
     let cover = select_folder_cover(entries)?;
     let bytes = fs.read(&folder.join(&*cover.name), 64 * 1024 * 1024).ok()?;
     let image = arke_core::thumbs::load_any_image(&bytes).ok()?;
-    Some(image.thumbnail(256, 384).into_rgba8())
+    Some(image.thumbnail(1024, 512).into_rgba8())
 }
 
 fn folder_cover_to_render_image(rgba: image::RgbaImage) -> Option<Arc<RenderImage>> {
@@ -307,9 +315,8 @@ fn wall_end(list: &[Entry], places: &[Place]) -> usize {
         .map_or(0, |k| k + 1)
 }
 
-/// What [`Laid`] was laid out with: the width, column and gap (as bits), and the headers'
-/// revision.
-type LayoutKey = (u32, u32, u32, u64, u64, u64);
+/// What [`Laid`] was laid out with: frame dimensions, content revisions and custom sizes.
+type LayoutKey = (u32, u32, u32, u64, u64, u64, u64);
 
 #[derive(Default)]
 struct CustomSizes {
@@ -478,6 +485,7 @@ impl Explorer {
             self.photos.headers.revision + self.photos.thumb_revision.get(),
             self.photos.custom_sizes.revision,
             self.photos.custom_sizes.reflow_revision,
+            self.photos.folder_cover_revision.get(),
         );
         if let Some(laid) = self
             .photos
@@ -924,8 +932,24 @@ impl Explorer {
     }
 
     /// The shape `entry`'s tile has, and whether it is its picture's own: a read header gives a
-    /// picture's; one not read yet holds 4:3, a video 16:9, anything else a square.
+    /// picture's; one not read yet holds 4:3, a video 16:9, a folder cover 5:7, anything else a
+    /// square.
     fn photo_shape(&self, entry: &Entry) -> (f32, bool) {
+        if entry.is_dir_like()
+            && self
+                .current_path()
+                .map(|dir| (dir.join(entry.name.as_ref()), entry.modified))
+                .is_some_and(|key| {
+                    self.photos
+                        .folder_covers
+                        .borrow()
+                        .images
+                        .get(&key)
+                        .is_some_and(Option::is_some)
+                })
+        {
+            return (5.0 / 7.0, false);
+        }
         if let Some(aspect) = self.photo_meta(entry).and_then(|m| m.aspect()) {
             let shape = layout::tile_aspect(Some(aspect), UNKNOWN_PICTURE);
             return (shape, (shape - aspect).abs() < 1e-3);
