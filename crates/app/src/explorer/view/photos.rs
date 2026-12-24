@@ -61,7 +61,7 @@ fn name_room() -> Pixels {
 /// How big a program's or a shortcut's own icon is on a tile `w` by `h` where other icons are
 /// `icon` wide (#2315): what its name leaves of the tile, up to the picture of the largest tile in
 /// the icons view, which is as big as an icon file's icons get.
-fn own_icon((w, _h): (f32, f32), icon: Pixels) -> Pixels {
+fn own_icon((w, h): (f32, f32), icon: Pixels) -> Pixels {
     let room = px(h) - name_room() - theme::s_8();
     let largest = crate::explorer::IconSize::LARGEST.tile().image;
     room.min(px(w) - theme::s_16()).min(largest).max(icon)

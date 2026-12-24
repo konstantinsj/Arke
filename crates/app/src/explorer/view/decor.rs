@@ -543,12 +543,12 @@ impl Decoration {
 
     pub(super) fn video_resolution(&self) -> Option<&'static str> {
         let (width, height) = self.video_metadata?.0?;
-        video_resolution_label(width, height)
+        Self::video_resolution_label(width, height)
     }
 
     pub(super) fn video_duration(&self) -> Option<String> {
         let duration = self.video_metadata?.1?;
-        Some(format_video_duration(duration))
+        Some(Self::format_video_duration(duration))
     }
 
     pub(super) fn video_frame(&self, index: usize) -> Option<&Arc<RenderImage>> {
