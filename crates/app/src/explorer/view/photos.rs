@@ -1060,9 +1060,7 @@ fn dvd_cover_body(
     selection: AnyElement,
 ) -> AnyElement {
     let gap_half = 9.0;
-    let caption_gap = f32::from(theme::s_6());
-    let cover_w = (w - gap_half * 2.0).max(0.0);
-    let cover_h = (h - gap_half * 2.0 - caption_gap - f32::from(name_room())).max(0.0);
+    let cover_h = cover_w * (7.0 / 5.0);
     let image_size = cover.front.size(0);
     let is_wide = image_size.width.0 > image_size.height.0;
     let image_width = image_size.width.0 as f32;
@@ -1075,7 +1073,9 @@ fn dvd_cover_body(
         .flex_col()
         .gap(theme::s_6())
         .px(px(gap_half))
-        .py(px(gap_half))
+        .pt(px(gap_half))
+        .pb(theme::s_6())
+
         .child(
             div()
                 .debug_selector(|| "dvd-folder-cover".to_owned())
