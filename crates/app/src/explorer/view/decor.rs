@@ -35,7 +35,7 @@ use super::cells::{
 };
 use super::name_text::NameText;
 use crate::assets::Icon;
-use crate::media::{ItemPicture, MediaKey};
+use crate::media::{ItemPicture, MediaKey, VideoMetadata};
 use crate::shell::KnownFolder;
 use crate::theme;
 
@@ -133,6 +133,7 @@ pub(in crate::explorer) struct Decoration {
     found: Vec<Range<usize>>,
     icon: ItemIcon,
     video_frames: Option<Arc<[Arc<RenderImage>]>>,
+    video_metadata: Option<VideoMetadata>,
     /// A symlink or junction, which gets Explorer's shortcut arrow.
     link: bool,
     /// A `.lnk`, whose icon has the arrow already, but not its target's thumbnail when it shows that
@@ -302,6 +303,7 @@ impl Explorer {
         let video_frames = image
             .as_ref()
             .and_then(|picture| picture.video_frames.clone());
+        let video_metadata = image.as_ref().and_then(|picture| picture.video_metadata);
         let icon = match (image, marks.known.get(k).copied().flatten()) {
             _ if marks.shares => ItemIcon::Share,
             // A plain folder only gets an image for its pictures: a custom icon makes it another
@@ -332,6 +334,7 @@ impl Explorer {
             found,
             icon,
             video_frames,
+            video_metadata,
             link: entry.is_link(),
             shortcut: entry.extension() == "lnk",
             app: marks.apps.get(k).cloned().flatten(),
@@ -362,7 +365,7 @@ pub(super) fn video_scrub_overlay(
             .top_0()
             .left_0()
             .w(thumb_width)
-            .h(thumb_height * 0.5)
+            .h(thumb_height * 0.25)
             .on_mouse_move(
                 cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
                     let rel_x = f32::from(event.position.x - left);
@@ -379,30 +382,22 @@ pub(super) fn video_frame_indicator(count: usize, active: usize) -> Option<Div> 
     (count > 1).then(|| {
         div()
             .absolute()
-            .left_0()
-            .right_0()
-            .bottom(theme::s_6())
+            .top(theme::s_6())
+            .left(theme::s_6())
+            .right(theme::s_6())
             .flex()
-            .justify_center()
-            .child(
+            .gap(theme::s_4())
+            .children((0..count).map(|index| {
                 div()
-                    .flex()
-                    .gap(theme::s_2())
-                    .px(theme::s_4())
-                    .py(theme::s_2())
+                    .flex_1()
+                    .h(gpui::px(3.))
                     .rounded(theme::R_FULL)
-                    .bg(theme::overlay())
-                    .children((0..count).map(|index| {
-                        div()
-                            .size(theme::s_2())
-                            .rounded(theme::R_FULL)
-                            .bg(if index == active {
-                                theme::text()
-                            } else {
-                                theme::text_subtle()
-                            })
-                    })),
-            )
+                    .bg(if index == active {
+                        theme::video_ink()
+                    } else {
+                        theme::video_ink_muted()
+                    })
+            }))
     })
 }
 
@@ -544,6 +539,30 @@ impl Decoration {
 
     pub(super) fn video_frame_count(&self) -> usize {
         self.video_frames.as_ref().map_or(0, |frames| frames.len())
+    }
+
+    pub(super) fn video_resolution(&self) -> Option<&'static str> {
+        let (width, height) = self.video_metadata?.0?;
+        Some(match width.min(height) {
+            2160.. => "4K",
+            1080.. => "1080p",
+            720.. => "720p",
+            540.. => "540p",
+            _ => "LQ",
+        })
+    }
+
+    pub(super) fn video_duration(&self) -> Option<String> {
+        let duration = self.video_metadata?.1?;
+        let seconds = duration.round() as u64;
+        let hours = seconds / 3600;
+        let minutes = (seconds % 3600) / 60;
+        let seconds = seconds % 60;
+        Some(if hours > 0 {
+            format!("{hours}:{minutes:02}:{seconds:02}")
+        } else {
+            format!("{minutes:02}:{seconds:02}")
+        })
     }
 
     pub(super) fn video_frame(&self, index: usize) -> Option<&Arc<RenderImage>> {

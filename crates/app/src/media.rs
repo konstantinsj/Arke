@@ -183,11 +183,15 @@ pub(crate) fn is_preview(image: &RenderImage) -> bool {
 }
 
 /// What a view draws for an item once it is loaded.
+pub(crate) type VideoMetadata = (Option<(u32, u32)>, Option<f64>);
+
 #[derive(Clone)]
 pub(crate) struct ItemPicture {
     pub(crate) image: Arc<RenderImage>,
     /// Alternate frames available while hovering a video tile.
     pub(crate) video_frames: Option<Arc<[Arc<RenderImage>]>>,
+    /// Dimensions and duration of the video, when the thumbnail host could read them.
+    pub(crate) video_metadata: Option<VideoMetadata>,
     /// It is the file's own icon (a program's, a shortcut's), which fills a tile as a thumbnail
     /// does (#2315); the icon of a type or of a folder keeps the size of Arke's icons.
     pub(crate) own_icon: bool,
@@ -1084,7 +1088,7 @@ pub(crate) fn video_frame_index(rel_x: f32, width: f32, count: usize) -> usize {
 
 enum MediaEvent {
     Loaded(MediaKey, Option<Thumbnail>),
-    VideoFrames(MediaKey, Vec<Thumbnail>),
+    VideoFrames(MediaKey, Vec<Thumbnail>, VideoMetadata),
     /// A folder's `desktop.ini` says it is one of Windows' own folders (#915): it has no picture,
     /// and the list draws Arke's icon for that folder.
     Known(MediaKey, KnownFolder),
@@ -1113,6 +1117,8 @@ pub(crate) struct MediaStore {
     services: Services,
     /// Decoded images; a `None` means loading failed (not retried until the file changes).
     decoded: Decoded<MediaKey, Arc<[Arc<RenderImage>]>>,
+    /// Video details by file version, shared by thumbnail sizes.
+    video_metadata: HashMap<FileVersion, VideoMetadata>,
     /// What each view on screen wants, by view and window.
     pins: Pins<MediaKey, EntityId, WindowId>,
     thumbs: Loader<MediaKey>,
@@ -1697,12 +1703,12 @@ fn video_loader(
         let frames = load_video_frames(key, shell.as_ref(), fs.as_ref(), &turns, &failed);
         #[cfg(windows)]
         let frames = load_video_frames(key, shell.as_ref(), fs.as_ref(), &failed);
-        let Ok(frames) = frames else {
+        let Ok((frames, metadata)) = frames else {
             let _ = tx.send(MediaEvent::Unavailable(key.clone()));
             return;
         };
         if key.is_video_clip() {
-            let _ = tx.send(MediaEvent::VideoFrames(key.clone(), frames));
+            let _ = tx.send(MediaEvent::VideoFrames(key.clone(), frames, metadata));
         } else {
             let _ = tx.send(MediaEvent::Loaded(key.clone(), frames.into_iter().next()));
         }
@@ -1715,17 +1721,17 @@ fn load_video_frames(
     fs: &dyn arke_core::Fs,
     #[cfg(not(windows))] turns: &DiskTurns,
     failed: &Mutex<HashSet<ThumbKey>>,
-) -> Result<Vec<Thumbnail>, ()> {
+) -> Result<(Vec<Thumbnail>, VideoMetadata), ()> {
     let thumb_key = key.thumb_key();
     let is_clip = key.is_video_clip();
     if failed.lock().contains(&thumb_key) {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), (None, None)));
     }
     if (is_ts_path(&key.path) || is_mod_path(&key.path))
         && !is_ts_stream(fs, &key.path, key.modified, key.size)
     {
         failed.lock().insert(thumb_key);
-        return Ok(Vec::new());
+        return Ok((Vec::new(), (None, None)));
     }
     if !is_clip {
         let mut unavailable = false;
@@ -1752,7 +1758,7 @@ fn load_video_frames(
             failed.lock().insert(thumb_key);
             remember_no_preview(key);
         }
-        return Ok(frame.into_iter().collect());
+        return Ok((frame.into_iter().collect(), (None, None)));
     }
 
     load_clip_frames(
@@ -1769,7 +1775,7 @@ fn load_clip_frames(
     shell: &dyn crate::shell::Shell,
     #[cfg(not(windows))] turns: &DiskTurns,
     failed: &Mutex<HashSet<ThumbKey>>,
-) -> Result<Vec<Thumbnail>, ()> {
+) -> Result<(Vec<Thumbnail>, VideoMetadata), ()> {
     let thumb_key = key.thumb_key();
     let percentages = key.video_thumbnail_percentages();
     let cached_frames: Vec<Thumbnail> = percentages
@@ -1779,7 +1785,7 @@ fn load_clip_frames(
         })
         .collect();
     if cached_frames.len() == percentages.len() {
-        return Ok(cached_frames);
+        return Ok((cached_frames, (None, None)));
     }
     #[cfg(not(windows))]
     let turn = turns.turn(&key.path);
@@ -1826,7 +1832,7 @@ fn load_clip_frames(
         }
         if incomplete && percentages.len() > 1 {
             match shell.video_thumbnail_at(&key.path, thumb_key.px.max(1), 50) {
-                Ok(Some(frame)) => Ok(Some(vec![frame])),
+                Ok(Some(frame)) => Ok(Some((vec![frame], (None, None)))),
                 Ok(None) if unavailable => Err(()),
                 Ok(None) => Ok(None),
                 Err(error) => {
@@ -1840,13 +1846,13 @@ fn load_clip_frames(
         } else if frames.is_empty() && unavailable {
             Err(())
         } else {
-            Ok((!frames.is_empty()).then_some(frames))
+            Ok((!frames.is_empty()).then_some((frames, (None, None))))
         }
     };
-    let (mut frames, unavailable) = match made {
-        Ok(Some(frames)) => (frames, false),
-        Ok(None) => (Vec::new(), false),
-        Err(()) => (Vec::new(), true),
+    let (mut frames, metadata, unavailable) = match made {
+        Ok(Some((frames, metadata))) => (frames, metadata, false),
+        Ok(None) => (Vec::new(), (None, None), false),
+        Err(()) => (Vec::new(), (None, None), true),
     };
     if frames.is_empty() {
         frames = cached_frames;
@@ -1862,7 +1868,7 @@ fn load_clip_frames(
         let frame_key = key.thumb_key_at_video_percent(*percent);
         let _ = thumb_cache().load(&frame_key, || Some(frame.clone()));
     }
-    Ok(frames)
+    Ok((frames, metadata))
 }
 
 impl MediaStore {
@@ -2174,6 +2180,7 @@ impl MediaStore {
         Self {
             services,
             decoded: Decoded::new(CACHE_BUDGET),
+            video_metadata: HashMap::new(),
             pins: Pins::default(),
             thumbs,
             icons,
@@ -2210,9 +2217,11 @@ impl MediaStore {
     fn handle(&mut self, event: MediaEvent, cx: &mut Context<Self>) {
         match event {
             MediaEvent::Loaded(key, thumb) => {
-                self.handle_loaded(key, thumb.into_iter().collect(), cx);
+                self.handle_loaded(key, thumb.into_iter().collect(), (None, None), cx);
             }
-            MediaEvent::VideoFrames(key, frames) => self.handle_loaded(key, frames, cx),
+            MediaEvent::VideoFrames(key, frames, metadata) => {
+                self.handle_loaded(key, frames, metadata, cx);
+            }
             MediaEvent::Known(key, kind) => {
                 self.icon_read(&key, cx);
                 self.known.insert(key.path.clone(), kind);
@@ -2266,7 +2275,13 @@ impl MediaStore {
         cx.notify();
     }
 
-    fn handle_loaded(&mut self, key: MediaKey, frames: Vec<Thumbnail>, cx: &mut Context<Self>) {
+    fn handle_loaded(
+        &mut self,
+        key: MediaKey,
+        frames: Vec<Thumbnail>,
+        metadata: VideoMetadata,
+        cx: &mut Context<Self>,
+    ) {
         self.net_read_ended(&key, cx);
         match key.kind {
             MediaKind::Thumbnail | MediaKind::Preview => self.thumbs.acknowledge(&key),
@@ -2285,6 +2300,15 @@ impl MediaStore {
         let late = key.kind == MediaKind::Preview && self.decoded.contains(&key.photo());
         let aside = key.kind == MediaKind::Cloud && frames.is_empty();
         if !late && !aside {
+            if metadata.0.is_some() || metadata.1.is_some() {
+                self.video_metadata
+                    .retain(|(path, _, _), _| path != &key.path);
+                if self.video_metadata.len() >= 256 {
+                    self.video_metadata.clear();
+                }
+                self.video_metadata
+                    .insert((key.path.clone(), key.modified, key.size), metadata);
+            }
             self.drop_preview(&key, cx);
             self.insert(key, frames);
             self.evict(cx);
@@ -2442,6 +2466,7 @@ impl MediaStore {
             free_images(image, cx);
         }
         self.known.clear();
+        self.video_metadata.clear();
         self.pins.clear();
         self.decoded_in_frame = false;
     }
@@ -2513,6 +2538,10 @@ impl MediaStore {
         Some(ItemPicture {
             image: Arc::clone(images.first()?),
             video_frames: key.is_video_clip().then(|| Arc::clone(&images)),
+            video_metadata: self
+                .video_metadata
+                .get(&(key.path.clone(), key.modified, key.size))
+                .copied(),
             own_icon: key.is_own_icon(),
         })
     }

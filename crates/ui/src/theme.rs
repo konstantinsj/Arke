@@ -1568,6 +1568,10 @@ pub fn video_ink() -> Rgba {
 pub fn video_ink_muted() -> Rgba {
     alpha(VIDEO_WHITE, 0.7)
 }
+/// The warm gold accent for a video's 4K resolution badge.
+pub fn video_badge_gold() -> Rgba {
+    hex(0xfbbf24)
+}
 /// The seek and volume tracks.
 pub fn video_track() -> Rgba {
     alpha(VIDEO_WHITE, 0.3)
