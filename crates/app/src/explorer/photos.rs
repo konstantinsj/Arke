@@ -262,7 +262,7 @@ fn select_folder_covers(
     let front = prioritized_front.or_else(|| {
         front_images
             .first()
-            .or_else(|| images.first())
+            .or_else(|| images.first().as_ref())
             .map(|entry| (*entry).clone())
     })?;
     Some((front, back))

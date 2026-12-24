@@ -219,7 +219,7 @@ impl Explorer {
         entries: &[Entry],
         shown: &[usize],
         cx: &mut Context<Self>,
-    ) -> HashMap<usize, Option<Arc<RenderImage>>> {
+    ) -> HashMap<usize, Option<FolderCover>> {
         let Some(dir) = self.current_path().map(Path::to_path_buf) else {
             return HashMap::new();
         };
