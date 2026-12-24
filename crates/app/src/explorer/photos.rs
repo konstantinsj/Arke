@@ -932,8 +932,8 @@ impl Explorer {
     }
 
     /// The shape `entry`'s tile has, and whether it is its picture's own: a read header gives a
-    /// picture's; one not read yet holds 4:3, a video 16:9, a folder cover 5:7, anything else a
-    /// square.
+    /// picture's; one not read yet holds 4:3, a video 16:9, and a folder cover tile leaves room
+    /// for the inset 5:7 cover and its name; anything else is a square.
     fn photo_shape(&self, entry: &Entry) -> (f32, bool) {
         if entry.is_dir_like()
             && self
@@ -948,7 +948,7 @@ impl Explorer {
                         .is_some_and(Option::is_some)
                 })
         {
-            return (5.0 / 7.0, false);
+            return (5.0 / 8.2, false);
         }
         if let Some(aspect) = self.photo_meta(entry).and_then(|m| m.aspect()) {
             let shape = layout::tile_aspect(Some(aspect), UNKNOWN_PICTURE);

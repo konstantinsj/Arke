@@ -468,7 +468,6 @@ impl Explorer {
             .hovered
             .then(|| super::decor::video_frame_indicator(decor.video_frame_count(), video_frame))
             .flatten();
-        let folder_badge = has_folder_cover.then(folder_cover_badge);
         let is_photo = file_kind(entry) == FileKind::Image || state.video;
         let resizing = self
             .photos
@@ -496,7 +495,7 @@ impl Explorer {
             // Nothing drawn in a tile reaches past it.
             .overflow_hidden()
             .rounded(radius)
-            .bg(theme::wash())
+            .when(!has_folder_cover, |tile| tile.bg(theme::wash()))
             .map(|tile| decor.dress(tile))
             .child(body)
             .children(super::decor::video_scrub_overlay(
@@ -510,7 +509,6 @@ impl Explorer {
             .child(selection_layer(state, radius, &group))
             .children(caption)
             .children(play)
-            .children(folder_badge)
             // Last: GPUI paints in order, so they cover the picture (#746).
             .children(check)
             .children(corner)
@@ -1032,43 +1030,56 @@ fn dvd_cover_body(
     ix: usize,
     pan: bool,
 ) -> AnyElement {
+    let gap_half = 9.0;
+    let name_reserve = f32::from(name_room()) + 4.0;
+    let cover_w = (w - gap_half * 2.0).max(0.0);
+    let cover_h = (h - gap_half - name_reserve).max(0.0);
     let image_size = image.size(0);
     let is_wide = image_size.width.0 > image_size.height.0;
     let image_width = image_size.width.0 as f32;
     let image_height = image_size.height.0 as f32;
-    let crop_width = (h * image_width / image_height - w).max(0.);
+    let crop_width = (cover_h * image_width / image_height - cover_w).max(0.0);
     div()
-        .debug_selector(|| "dvd-folder-cover".to_owned())
         .relative()
         .size_full()
-        .overflow_hidden()
-        .rounded(theme::r_photo())
-        .child(if is_wide {
-            img(image)
+        .child(
+            div()
+                .debug_selector(|| "dvd-folder-cover".to_owned())
                 .absolute()
-                .top_0()
-                .h_full()
-                .w(px(h * image_width / image_height))
-                .object_fit(ObjectFit::Fill)
-                .with_spring(
-                    format!("dvd-cover-pan-{ix}"),
-                    SpringAnimation::new(SpringConfig::new(220., 30., 1.)).to(if pan {
-                        1.
-                    } else {
-                        0.
-                    }),
-                    move |image, progress| {
-                        // Zero aligns the front (right); one exposes the back (left).
-                        image.left(px(-crop_width * (1. - progress.clamp(0., 1.))))
-                    },
-                )
-                .into_any_element()
-        } else {
-            img(image)
-                .size_full()
-                .object_fit(ObjectFit::Cover)
-                .into_any_element()
-        })
+                .left(px(gap_half))
+                .right(px(gap_half))
+                .top(px(gap_half))
+                .bottom(px(name_reserve))
+                .overflow_hidden()
+                .rounded(theme::r_photo())
+                .child(if is_wide {
+                    img(image)
+                        .absolute()
+                        .top_0()
+                        .h_full()
+                        .w(px(cover_h * image_width / image_height))
+                        .object_fit(ObjectFit::Fill)
+                        .with_spring(
+                            format!("dvd-cover-pan-{ix}"),
+                            SpringAnimation::new(SpringConfig::new(220., 30., 1.)).to(if pan {
+                                1.
+                            } else {
+                                0.
+                            }),
+                            move |image, progress| {
+                                // Zero aligns the front (right); one exposes the back (left).
+                                image.left(px(-crop_width * (1. - progress.clamp(0., 1.))))
+                            },
+                        )
+                        .into_any_element()
+                } else {
+                    img(image)
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .into_any_element()
+                })
+                .child(folder_cover_badge()),
+        )
         .into_any_element()
 }
 
