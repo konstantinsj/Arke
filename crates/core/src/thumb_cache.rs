@@ -1047,10 +1047,10 @@ impl ThumbCache {
         Some(thumb)
     }
 
-    /// A small record that isn't a picture (a photo's size and day for the photo wall,
-    /// [`crate::photo_meta`]), kept by the same rules: from memory, else from disk, else made by
-    /// `source` and stored in both. Its key's `px` must be one no thumbnail is decoded at. On a
-    /// background thread (it may read the disk).
+    /// An opaque record that isn't a picture (for example photo metadata or a video's frame set),
+    /// kept by the same rules: from memory, else from disk, else made by `source` and stored in
+    /// both. Its key's `px` must be one no thumbnail is decoded at. On a background thread (it may
+    /// read the disk).
     pub fn load_record(
         &self,
         key: &ThumbKey,
@@ -1267,6 +1267,28 @@ mod tests {
         let from_disk = fresh.load(&k, || panic!("decoded again")).unwrap();
         assert_eq!((from_disk.width, from_disk.height), (192, 128));
         assert!(fresh.in_memory(&k).is_some());
+    }
+
+    #[test]
+    fn an_opaque_record_comes_from_disk() {
+        let tmp = TempDir::new("opaque-record");
+        let key = key("clip.mp4", 512);
+        let cache = ThumbCache::new(1 << 20, Some((tmp.0.clone(), 1 << 20)));
+        assert_eq!(
+            cache
+                .load_record(&key, || Some(b"frames and metadata".to_vec()))
+                .as_deref(),
+            Some(&b"frames and metadata"[..])
+        );
+        drop(cache);
+
+        let fresh = ThumbCache::new(1 << 20, Some((tmp.0, 1 << 20)));
+        assert_eq!(
+            fresh
+                .load_record(&key, || panic!("record regenerated"))
+                .as_deref(),
+            Some(&b"frames and metadata"[..])
+        );
     }
 
     /// What is kept is told without reading the disk: in memory, or in the folder's index once it

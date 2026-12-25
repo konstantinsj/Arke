@@ -184,6 +184,96 @@ pub(crate) fn is_preview(image: &RenderImage) -> bool {
 
 pub(crate) type VideoMetadata = (Option<(u32, u32)>, Option<f64>);
 
+const VIDEO_FRAME_CACHE_MAGIC: &[u8; 8] = b"ARKVFR01";
+
+fn normalize_video_thumbnail_percentages(percentages: &[f64]) -> Vec<f64> {
+    let percentages: Vec<f64> = percentages
+        .iter()
+        .copied()
+        .filter(|percent| percent.is_finite() && (0.0..=100.0).contains(percent))
+        .map(|percent| if percent == 0.0 { 0.0 } else { percent })
+        .take(5)
+        .collect();
+    if percentages.is_empty() {
+        vec![3.0, 5.0, 10.0]
+    } else {
+        percentages
+    }
+}
+
+fn encode_video_frame_record(frames: &[Thumbnail], metadata: VideoMetadata) -> Option<Vec<u8>> {
+    if frames.is_empty() {
+        return None;
+    }
+    let mut out = VIDEO_FRAME_CACHE_MAGIC.to_vec();
+    let mut flags = 0;
+    if metadata.0.is_some() {
+        flags |= 1;
+    }
+    if metadata
+        .1
+        .is_some_and(|duration| duration.is_finite() && duration > 0.0)
+    {
+        flags |= 2;
+    }
+    out.push(flags);
+    if let Some((width, height)) = metadata.0 {
+        out.extend_from_slice(&width.to_le_bytes());
+        out.extend_from_slice(&height.to_le_bytes());
+    }
+    if flags & 2 != 0 {
+        out.extend_from_slice(&metadata.1?.to_bits().to_le_bytes());
+    }
+    out.extend_from_slice(&u32::try_from(frames.len()).ok()?.to_le_bytes());
+    for frame in frames {
+        let encoded = arke_core::thumb_cache::encode(frame)?;
+        out.extend_from_slice(&u32::try_from(encoded.len()).ok()?.to_le_bytes());
+        out.extend_from_slice(&encoded);
+    }
+    Some(out)
+}
+
+fn decode_video_frame_record(bytes: &[u8]) -> Option<(Vec<Thumbnail>, VideoMetadata)> {
+    let mut bytes = bytes.strip_prefix(VIDEO_FRAME_CACHE_MAGIC)?;
+    let (&flags, rest) = bytes.split_first()?;
+    if flags & !3 != 0 {
+        return None;
+    }
+    bytes = rest;
+    let dimensions = if flags & 1 != 0 {
+        let (encoded, rest) = bytes.split_first_chunk::<8>()?;
+        bytes = rest;
+        Some((
+            u32::from_le_bytes(encoded[..4].try_into().ok()?),
+            u32::from_le_bytes(encoded[4..].try_into().ok()?),
+        ))
+    } else {
+        None
+    };
+    let duration = if flags & 2 != 0 {
+        let (encoded, rest) = bytes.split_first_chunk::<8>()?;
+        bytes = rest;
+        let duration = f64::from_bits(u64::from_le_bytes(*encoded));
+        (duration.is_finite() && duration > 0.0).then_some(duration)?
+    } else {
+        None
+    };
+    let (encoded_count, mut rest) = bytes.split_first_chunk::<4>()?;
+    let count = usize::try_from(u32::from_le_bytes(*encoded_count)).ok()?;
+    if count == 0 || count > 5 {
+        return None;
+    }
+    let mut frames = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (encoded_len, after_len) = rest.split_first_chunk::<4>()?;
+        let len = usize::try_from(u32::from_le_bytes(*encoded_len)).ok()?;
+        let (encoded, after_frame) = after_len.split_at_checked(len)?;
+        frames.push(arke_core::thumb_cache::decode(encoded)?);
+        rest = after_frame;
+    }
+    rest.is_empty().then_some((frames, (dimensions, duration)))
+}
+
 /// What a view draws for an item once it is loaded.
 #[derive(Clone)]
 pub(crate) struct ItemPicture {
@@ -953,6 +1043,7 @@ impl MediaKey {
     /// Uses the normalized frame positions for a clip's preview and cache key.
     pub(crate) fn with_video_thumbnail_percentages(mut self, percentages: &[f64]) -> Self {
         if self.is_video_clip() {
+            let percentages = normalize_video_thumbnail_percentages(percentages);
             self.video_thumbnail_percentages = percentages
                 .iter()
                 .map(|percent| {
@@ -1784,77 +1875,86 @@ fn load_clip_frames(
             thumb_cache().load(&key.thumb_key_at_video_percent(*percent), || None)
         })
         .collect();
-    #[cfg(not(windows))]
-    if cached_frames.len() == percentages.len() {
-        return Ok((cached_frames, (None, None)));
-    }
-    #[cfg(not(windows))]
-    let turn = turns.turn(&key.path);
-    #[cfg(not(windows))]
-    let _turn = turn.as_ref().map(|turn| turn.lock());
-    #[cfg(windows)]
-    let made = {
-        let _ = shell;
-        crate::thumb_host::video_thumbnails(&key.path, thumb_key.px.max(1), &percentages).map_err(
-            |error| {
-                log::info!(
-                    "video thumbnail unavailable for {}: {error}",
-                    key.path.display()
-                );
-            },
-        )
-    };
-    #[cfg(not(windows))]
-    let made = {
-        let mut frames = Vec::new();
-        let mut unavailable = false;
-        let mut incomplete = false;
-        for percent in &percentages {
-            match shell.video_thumbnail_at(
-                &key.path,
-                thumb_key.px.max(1),
-                frame_cache_percent(*percent),
-            ) {
-                Ok(Some(frame)) => frames.push(frame),
-                Ok(None) => {
-                    incomplete = true;
-                    break;
-                }
-                Err(error) => {
+    let mut unavailable = false;
+    let record = thumb_cache().load_record(&thumb_key, || {
+        #[cfg(not(windows))]
+        if cached_frames.len() == percentages.len() {
+            return encode_video_frame_record(&cached_frames, (None, None));
+        }
+        #[cfg(not(windows))]
+        let turn = turns.turn(&key.path);
+        #[cfg(not(windows))]
+        let _turn = turn.as_ref().map(|turn| turn.lock());
+        #[cfg(windows)]
+        let made = {
+            let _ = shell;
+            crate::thumb_host::video_thumbnails(&key.path, thumb_key.px.max(1), &percentages)
+                .map_err(|error| {
                     log::info!(
                         "video thumbnail unavailable for {}: {error}",
                         key.path.display()
                     );
-                    unavailable = true;
-                    incomplete = true;
-                    break;
+                })
+        };
+        #[cfg(not(windows))]
+        let made = {
+            let mut frames = Vec::new();
+            let mut had_error = false;
+            let mut incomplete = false;
+            for percent in &percentages {
+                match shell.video_thumbnail_at(
+                    &key.path,
+                    thumb_key.px.max(1),
+                    frame_cache_percent(*percent),
+                ) {
+                    Ok(Some(frame)) => frames.push(frame),
+                    Ok(None) => {
+                        incomplete = true;
+                        break;
+                    }
+                    Err(error) => {
+                        log::info!(
+                            "video thumbnail unavailable for {}: {error}",
+                            key.path.display()
+                        );
+                        had_error = true;
+                        incomplete = true;
+                        break;
+                    }
                 }
             }
-        }
-        if incomplete && percentages.len() > 1 {
-            match shell.video_thumbnail_at(&key.path, thumb_key.px.max(1), 50) {
-                Ok(Some(frame)) => Ok(Some((vec![frame], (None, None)))),
-                Ok(None) if unavailable => Err(()),
-                Ok(None) => Ok(None),
-                Err(error) => {
-                    log::info!(
-                        "video thumbnail unavailable for {}: {error}",
-                        key.path.display()
-                    );
-                    Err(())
+            if incomplete && percentages.len() > 1 {
+                match shell.video_thumbnail_at(&key.path, thumb_key.px.max(1), 50) {
+                    Ok(Some(frame)) => Ok(Some((vec![frame], (None, None)))),
+                    Ok(None) if had_error => Err(()),
+                    Ok(None) => Ok(None),
+                    Err(error) => {
+                        log::info!(
+                            "video thumbnail unavailable for {}: {error}",
+                            key.path.display()
+                        );
+                        Err(())
+                    }
                 }
+            } else if frames.is_empty() && had_error {
+                Err(())
+            } else {
+                Ok((!frames.is_empty()).then_some((frames, (None, None))))
             }
-        } else if frames.is_empty() && unavailable {
-            Err(())
-        } else {
-            Ok((!frames.is_empty()).then_some((frames, (None, None))))
+        };
+        match made {
+            Ok(Some((frames, metadata))) => encode_video_frame_record(&frames, metadata),
+            Ok(None) => None,
+            Err(()) => {
+                unavailable = true;
+                None
+            }
         }
-    };
-    let (mut frames, metadata, unavailable) = match made {
-        Ok(Some((frames, metadata))) => (frames, metadata, false),
-        Ok(None) => (Vec::new(), (None, None), false),
-        Err(()) => (Vec::new(), (None, None), true),
-    };
+    });
+    let (mut frames, metadata) = record
+        .as_deref()
+        .and_then(decode_video_frame_record)
+        .unwrap_or_else(|| (Vec::new(), (None, None)));
     if frames.is_empty() {
         frames = cached_frames;
     }
@@ -3519,7 +3619,11 @@ mod svg_thumbnail_tests {
 
 #[cfg(test)]
 mod preview_tests {
-    use super::{MediaKey, MediaKind, video_frame_index, with_previews};
+    use super::{
+        MediaKey, MediaKind, decode_video_frame_record, encode_video_frame_record,
+        normalize_video_thumbnail_percentages, video_frame_index, with_previews,
+    };
+    use arke_core::thumbs::Thumbnail;
     use arke_core::{Entry, EntryKind};
     use std::path::Path;
 
@@ -3549,6 +3653,28 @@ mod preview_tests {
         assert_eq!(video_frame_index(34., 100., 3), 1);
         assert_eq!(video_frame_index(100., 100., 3), 2);
         assert_eq!(video_frame_index(0., 0., 3), 0);
+        assert_eq!(
+            normalize_video_thumbnail_percentages(&[f64::NAN, 101.]),
+            [3., 5., 10.]
+        );
+    }
+
+    #[test]
+    fn video_frame_cache_record_keeps_frames_and_metadata_together() {
+        let frame = Thumbnail {
+            width: 2,
+            height: 1,
+            rgba: vec![255, 0, 0, 255, 0, 255, 0, 255],
+        };
+        let encoded = encode_video_frame_record(
+            std::slice::from_ref(&frame),
+            (Some((1920, 1080)), Some(42.5)),
+        )
+        .expect("a cache record");
+        let (frames, metadata) = decode_video_frame_record(&encoded).expect("a valid record");
+        assert_eq!(frames.len(), 1);
+        assert_eq!((frames[0].width, frames[0].height), (2, 1));
+        assert_eq!(metadata, (Some((1920, 1080)), Some(42.5)));
     }
 
     /// Only a big JPEG's thumbnail bigger than its EXIF preview has the preview stand in; at the
