@@ -1,6 +1,5 @@
-//! The status row (#528): the item count and, with a selection, its count and size in a thin row
-//! along the bottom of each pane's paper, under the list, not in the pane row; one per pane,
-//! hidden by its setting, and never over a row since the list ends above it.
+//! The status row (#528): the folder's item count and loaded-entry size, or, with a selection,
+//! its count and size, in a thin row along the bottom of each pane's paper.
 
 use arke_core::format::format_size;
 use gpui::{Bounds, Modifiers, MouseButton, Pixels, point, px, size};
@@ -84,11 +83,14 @@ fn select(cx: &mut VisualTestContext, view: &Entity<Explorer>, names: &[&str]) {
     settle(cx);
 }
 
-/// "3 items" in a thin row across the bottom of the paper, under the list.
+/// "3 items · 42 B" in a thin row across the bottom of the paper, under the list.
 #[gpui::test]
-fn the_row_shows_the_item_count_under_the_list(cx: &mut TestAppContext) {
+fn the_row_shows_the_item_count_and_folder_size_under_the_list(cx: &mut TestAppContext) {
     let (_ws, _view, cx) = open(cx, 1200.);
-    assert_eq!(row_text(cx).as_deref(), Some("3 items"));
+    assert_eq!(
+        row_text(cx).as_deref(),
+        Some(format!("3 items · {}", format_size(42)).as_str())
+    );
     let row = bounds(cx, "status-row");
     let paper = bounds(cx, "paper");
     let list = bounds(cx, "file-list");
@@ -146,7 +148,7 @@ fn one_selected_item_adds_its_dates(cx: &mut TestAppContext) {
 }
 
 /// With files selected: their count and size after the item count; with nothing selected again,
-/// the count alone.
+/// the folder's loaded-entry size.
 #[gpui::test]
 fn a_selection_adds_its_count_and_size(cx: &mut TestAppContext) {
     let (_ws, view, cx) = open(cx, 1200.);
@@ -164,7 +166,52 @@ fn a_selection_adds_its_count_and_size(cx: &mut TestAppContext) {
         Some(format!("3 items, {two} · {}", format_size(42)))
     );
     select(cx, &view, &[]);
-    assert_eq!(row_text(cx).as_deref(), Some("3 items"));
+    assert_eq!(
+        row_text(cx).as_deref(),
+        Some(format!("3 items · {}", format_size(42)).as_str())
+    );
+}
+
+/// Folders whose sizes aren't already known don't add a size or trigger a walk.
+#[gpui::test]
+fn the_row_omits_size_for_only_unsized_folders(cx: &mut TestAppContext) {
+    use crate::explorer::FolderSize;
+
+    let fs = FakeFs::new();
+    fs.insert_dir(DIR, vec![dir("sub")]);
+    fs.insert_dir(Path::new(DIR).join("sub"), vec![file("a.txt", 12)]);
+    let (ws, cx) = setup_workspace_with(cx, fs, Arc::new(FakeShell::default()), DIR);
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    cx.update(|_, cx| {
+        crate::settings::SettingsStore::global(cx)
+            .update(cx, |s, cx| s.update(|st| st.folder_sizes = false, cx));
+    });
+    wait_until(cx, &view, "load", loaded(DIR));
+    cx.simulate_resize(size(px(1200.), px(650.)));
+    settle(cx);
+
+    assert_eq!(row_text(cx).as_deref(), Some("1 item"));
+    assert_eq!(
+        view.read_with(cx, |v, _| v.folder_size("sub")),
+        FolderSize::Unknown
+    );
+}
+
+/// A known zero-byte file still has a size to show.
+#[gpui::test]
+fn the_row_shows_zero_for_zero_size_files(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(DIR, vec![file("empty.txt", 0)]);
+    let (ws, cx) = setup_workspace_with(cx, fs, Arc::new(FakeShell::default()), DIR);
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(DIR));
+    cx.simulate_resize(size(px(1200.), px(650.)));
+    settle(cx);
+
+    assert_eq!(
+        row_text(cx).as_deref(),
+        Some(format!("1 item · {}", format_size(0)).as_str())
+    );
 }
 
 /// With "Calculate folder sizes" off, a selection with folders says how many of them its size

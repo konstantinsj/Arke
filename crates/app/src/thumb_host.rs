@@ -103,6 +103,11 @@ struct Reply {
     /// What a [`Kind::Details`] request asked for (`None`: nothing known).
     #[serde(default)]
     details: Option<MediaDetails>,
+    /// Dimensions and duration probed for a video clip.
+    #[serde(default)]
+    video_dimensions: Option<(u32, u32)>,
+    #[serde(default)]
+    video_duration: Option<f64>,
     /// Why there is no picture, in the words of the system's error, for the log.
     #[serde(default)]
     why: Option<String>,
@@ -147,8 +152,14 @@ pub(crate) fn run() {
     let mut out = std::io::stdout().lock();
     while let Ok(request) = rx.recv_timeout(IDLE) {
         let mut pending = false;
-        let (picture, pictures, details, why) = match request.kind {
-            Kind::Details => (None, Vec::new(), details_of(&request.path), None),
+        let (picture, pictures, details, video_metadata, why) = match request.kind {
+            Kind::Details => (
+                None,
+                Vec::new(),
+                details_of(&request.path),
+                (None, None),
+                None,
+            ),
             kind @ (Kind::Cached | Kind::Cloud) => {
                 let cached_only = matches!(kind, Kind::Cached);
                 let made = make_cloud(&request.path, request.max_side, cached_only);
@@ -158,7 +169,13 @@ pub(crate) fn run() {
                     .as_ref()
                     .and_then(arke_core::thumb_cache::encode);
                 let hex = bytes.map(|bytes| arke_core::format::hex(&bytes));
-                (hex.clone(), hex.into_iter().collect(), None, made.why)
+                (
+                    hex.clone(),
+                    hex.into_iter().collect(),
+                    None,
+                    (None, None),
+                    made.why,
+                )
             }
             kind => match make(
                 kind,
@@ -166,7 +183,7 @@ pub(crate) fn run() {
                 request.max_side,
                 &request.video_thumbnail_percentages,
             ) {
-                Ok(frames) => {
+                Ok((frames, video_metadata)) => {
                     let pictures: Vec<String> = frames
                         .iter()
                         .filter_map(arke_core::thumb_cache::encode)
@@ -175,9 +192,9 @@ pub(crate) fn run() {
                     let picture = pictures.first().cloned();
                     let why = (pictures.len() != frames.len())
                         .then(|| "a picture could not be encoded".to_owned());
-                    (picture, pictures, None, why)
+                    (picture, pictures, None, video_metadata, why)
                 }
-                Err(why) => (None, Vec::new(), None, Some(why)),
+                Err(why) => (None, Vec::new(), None, (None, None), Some(why)),
             },
         };
         let pdf_missing =
@@ -187,6 +204,8 @@ pub(crate) fn run() {
             picture,
             pictures,
             details,
+            video_dimensions: video_metadata.0,
+            video_duration: video_metadata.1,
             why,
             pending,
             pdf_missing,
@@ -206,16 +225,15 @@ fn make(
     path: &Path,
     max_side: u32,
     video_thumbnail_percentages: &[f64],
-) -> Result<Vec<Thumbnail>, String> {
+) -> Result<(Vec<Thumbnail>, crate::media::VideoMetadata), String> {
     match kind {
         Kind::Video => match ffmpeg_video_frames(path, max_side, video_thumbnail_percentages) {
-            Some(frames) if !frames.is_empty() => Ok(frames),
-            _ => {
-                crate::platform::sys::make_video_thumbnail(path, max_side).map(|frame| vec![frame])
-            }
+            Some((frames, metadata)) if !frames.is_empty() => Ok((frames, metadata)),
+            _ => crate::platform::sys::make_video_thumbnail(path, max_side)
+                .map(|frame| (vec![frame], (None, None))),
         },
         Kind::Pdf => crate::platform::sys::render_pdf_page(path, 0, (max_side, max_side))
-            .map(|r| vec![r.image])
+            .map(|r| (vec![r.image], (None, None)))
             .map_err(|e| match &e {
                 crate::shell::PlatformError::Os(os) if os.is_class_not_registered() => {
                     PDF_MISSING_WHY.to_owned()
@@ -260,10 +278,16 @@ struct VideoFrameKey {
 }
 
 #[cfg(not(test))]
-static VIDEO_FRAMES: OnceLock<Mutex<HashMap<VideoFrameKey, Vec<Thumbnail>>>> = OnceLock::new();
+static VIDEO_FRAMES: OnceLock<
+    Mutex<HashMap<VideoFrameKey, (Vec<Thumbnail>, crate::media::VideoMetadata)>>,
+> = OnceLock::new();
 
 #[cfg(not(test))]
-fn ffmpeg_video_frames(path: &Path, max_side: u32, percentages: &[f64]) -> Option<Vec<Thumbnail>> {
+fn ffmpeg_video_frames(
+    path: &Path,
+    max_side: u32,
+    percentages: &[f64],
+) -> Option<(Vec<Thumbnail>, crate::media::VideoMetadata)> {
     let percentages = normalized_video_percentages(percentages);
     let metadata = std::fs::metadata(path).ok();
     let key = VideoFrameKey {
@@ -289,44 +313,70 @@ fn ffmpeg_video_frames(path: &Path, max_side: u32, percentages: &[f64]) -> Optio
         frames.insert(key, extracted.clone());
         Some(extracted)
     })?;
-    source
+    let fitted = source
+        .0
         .into_iter()
         .map(|frame| fit_video_thumbnail(frame, max_side))
-        .collect()
+        .collect::<Option<Vec<_>>>()?;
+    Some((fitted, source.1))
 }
 
 #[cfg(not(test))]
-fn ffmpeg_video_frames_at_base(path: &Path, percentages: &[f64]) -> Option<Vec<Thumbnail>> {
+fn ffmpeg_video_frames_at_base(
+    path: &Path,
+    percentages: &[f64],
+) -> Option<(Vec<Thumbnail>, crate::media::VideoMetadata)> {
     let mut ffprobe = Command::new("ffprobe");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         ffprobe.creation_flags(0x08000000);
     }
-    let duration = ffprobe
+    let probe = ffprobe
         .stderr(Stdio::null())
         .args([
             "-v",
             "error",
+            "-select_streams",
+            "v:0",
             "-show_entries",
-            "format=duration",
+            "stream=width,height:format=duration",
             "-of",
-            "default=noprint_wrappers=1:nokey=1",
+            "json",
         ])
         .arg(path)
         .output()
         .ok()
         .filter(|output| output.status.success())
         .and_then(|output| {
-            std::str::from_utf8(&output.stdout)
-                .ok()?
-                .trim()
-                .parse::<f64>()
-                .ok()
+            let probe: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+            let dimensions = probe
+                .get("streams")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|streams| streams.first())
+                .and_then(|stream| {
+                    Some((
+                        u32::try_from(stream.get("width")?.as_u64()?).ok()?,
+                        u32::try_from(stream.get("height")?.as_u64()?).ok()?,
+                    ))
+                });
+            let duration = probe
+                .get("format")
+                .and_then(|format| format.get("duration"))
+                .and_then(|duration| {
+                    duration
+                        .as_str()
+                        .and_then(|value| value.parse::<f64>().ok())
+                        .or_else(|| duration.as_f64())
+                })
+                .filter(|duration| duration.is_finite() && *duration > 0.);
+            Some((dimensions, duration))
         })
-        .filter(|duration| duration.is_finite() && *duration > 0.);
+        .unwrap_or((None, None));
+    let duration = probe.1;
     let Some(duration) = duration else {
-        return ffmpeg_video_frame_at(path, VIDEO_FRAME_SIZE, Some(0.0)).map(|frame| vec![frame]);
+        return ffmpeg_video_frame_at(path, VIDEO_FRAME_SIZE, Some(0.0))
+            .map(|frame| (vec![frame], probe));
     };
     let latest = (duration - 0.1).max(0.0);
     let positions = percentages
@@ -335,11 +385,12 @@ fn ffmpeg_video_frames_at_base(path: &Path, percentages: &[f64]) -> Option<Vec<T
     let mut frames = Vec::with_capacity(percentages.len());
     for position in positions {
         let Some(frame) = ffmpeg_video_frame_at(path, VIDEO_FRAME_SIZE, Some(position)) else {
-            return ffmpeg_video_frame_at(path, VIDEO_FRAME_SIZE, None).map(|frame| vec![frame]);
+            return ffmpeg_video_frame_at(path, VIDEO_FRAME_SIZE, None)
+                .map(|frame| (vec![frame], probe));
         };
         frames.push(frame);
     }
-    Some(frames)
+    Some((frames, probe))
 }
 
 #[cfg(not(test))]
@@ -539,7 +590,7 @@ pub(crate) fn video_thumbnails(
     path: &Path,
     max_side: u32,
     percentages: &[f64],
-) -> Result<Option<Vec<Thumbnail>>, HostError> {
+) -> Result<Option<(Vec<Thumbnail>, crate::media::VideoMetadata)>, HostError> {
     ask_frames(
         &mut STATE.get_or_init(Mutex::default).lock(),
         path,
@@ -671,13 +722,14 @@ fn ask_frames(
     path: &Path,
     max_side: u32,
     percentages: &[f64],
-) -> Result<Option<Vec<Thumbnail>>, HostError> {
+) -> Result<Option<(Vec<Thumbnail>, crate::media::VideoMetadata)>, HostError> {
     let reply = exchange_at(state, Kind::Video, path, max_side, percentages)?;
     let why = reply.as_ref().and_then(|reply| reply.why.clone());
     let Some(reply) = reply else {
         note_gave_up(Kind::Video, path, None);
         return Ok(None);
     };
+    let metadata = (reply.video_dimensions, reply.video_duration);
     let mut frames: Vec<Thumbnail> = reply
         .pictures
         .iter()
@@ -693,7 +745,7 @@ fn ask_frames(
         return Ok(None);
     }
     MADE_PICTURES.first(&gave_up_note(Kind::Video, path, None).0);
-    Ok(Some(frames))
+    Ok(Some((frames, metadata)))
 }
 
 /// Cases ([`gave_up_note`]) that made a picture in this run.

@@ -104,75 +104,6 @@ pub(super) fn thumbnails(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyEl
     )
 }
 
-/// Where video thumbnails take their frame from.
-pub(super) fn video_thumbnail_percent(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
-    let value = p.s.video_thumbnail_percent.min(95);
-    let slider = crate::slider::slider(
-        f32::from(value) / 95.,
-        Rc::clone(&p.panel.slider_drag),
-        Rc::new(|fraction: f32, _: &mut Window, cx: &mut App| {
-            let percent = ((fraction.clamp(0., 1.) * 19.).round() as u8) * 5;
-            set_video_thumbnail_percent(percent.min(95), cx);
-        }),
-    )
-    .w(theme::scaled_px(160.))
-    .max_w_full();
-    let label = t!("settings.video_thumbnail_percent");
-    let control = div()
-        .id("video-thumbnail-percent")
-        .debug_selector(|| "video-thumbnail-percent".to_owned())
-        .a11y(gpui::Role::Slider, label.clone().into_owned())
-        .when(crate::a11y::active(), |d| d.aria_value(format!("{value}%")))
-        .a11y_node(move |node| {
-            node.set_numeric_value(f64::from(value));
-            node.set_min_numeric_value(0.);
-            node.set_max_numeric_value(95.);
-            node.set_numeric_value_step(5.);
-        })
-        .key_stop()
-        .rounded(theme::r_8())
-        .on_key_down(move |event: &gpui::KeyDownEvent, _, cx| {
-            if event.keystroke.modifiers.modified() {
-                return;
-            }
-            let to = match event.keystroke.key.as_str() {
-                "left" | "down" => value.saturating_sub(5),
-                "right" | "up" => value.saturating_add(5).min(95),
-                "pagedown" => value.saturating_sub(20),
-                "pageup" => value.saturating_add(20).min(95),
-                "home" => 0,
-                "end" => 95,
-                _ => return,
-            };
-            cx.stop_propagation();
-            set_video_thumbnail_percent(to, cx);
-        })
-        .child(slider);
-    sub_row_with(
-        label,
-        None,
-        two_controls(
-            div()
-                .w(theme::scaled_px(40.))
-                .text_color(theme::text_muted())
-                .child(format!("{value}%")),
-            theme::s_8(),
-            control,
-        ),
-    )
-}
-
-fn set_video_thumbnail_percent(percent: u8, cx: &mut App) {
-    let percent = percent.min(95);
-    if SettingsStore::global(cx)
-        .read(cx)
-        .settings
-        .video_thumbnail_percent
-        != percent
-    {
-        set(cx, |settings| settings.video_thumbnail_percent = percent);
-    }
-}
 
 /// Positions of the frames used for video thumbnails and hover scrubbing.
 pub(super) fn video_thumbnail_percentages(
@@ -437,12 +368,25 @@ impl SettingsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = input.read(cx).committed_text();
+        let raw = input.read(cx).committed_text();
+        let finalize = matches!(event, InputEvent::Confirm);
+        let text = if finalize {
+            normalize_video_thumbnail_percentages(&raw)
+        } else {
+            raw
+        };
         set(cx, |settings| {
             if settings.video_thumbnail_percentages != text {
-                settings.video_thumbnail_percentages = text;
+                settings.video_thumbnail_percentages = text.clone();
             }
         });
+        if finalize {
+            input.update(cx, |input, cx| {
+                if input.text() != text {
+                    input.set_text(text, cx);
+                }
+            });
+        }
         if matches!(event, InputEvent::Confirm | InputEvent::Cancel) {
             window.focus(&self.focus, cx);
         }
@@ -516,4 +460,25 @@ impl SettingsPanel {
         })
         .detach();
     }
+}
+
+fn normalize_video_thumbnail_percentages(raw: &str) -> String {
+    let mut values: Vec<String> = raw
+        .split(',')
+        .filter_map(|part| part.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| {
+            let clamped = v.clamp(0.0, 100.0);
+            if (clamped.fract()).abs() < 1e-3 {
+                format!("{}", clamped.round() as u8)
+            } else {
+                format!("{clamped:.1}")
+            }
+        })
+        .take(5)
+        .collect();
+    if values.is_empty() {
+        values = vec!["3".into(), "5".into(), "10".into()];
+    }
+    values.join(", ")
 }

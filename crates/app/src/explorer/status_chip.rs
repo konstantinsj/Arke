@@ -1,6 +1,7 @@
-//! The status row (#528): the folder's item count and, with a selection, how many are selected
-//! and their size, in a thin row along the bottom of each pane's paper, like File Explorer's
-//! status bar. It used to be in the pane row, where it took room from the path bar.
+//! The status row (#528): the folder's item count and loaded-entry size, or, with a selection,
+//! how many are selected and their size, in a thin row along the bottom of each pane's paper,
+//! like File Explorer's status bar. It used to be in the pane row, where it took room from the
+//! path bar.
 //!
 //! - A row of its own under the list (and the preview pane beside it), so it never covers a row:
 //!   the list ends above it. Each pane of a split tab has its own; it doesn't reach the sidebar.
@@ -8,10 +9,11 @@
 //!   on the right. Only spacing sets it off from the list: a hairline sat right under the list's
 //!   sideways scrollbar and looked cramped, in a split pane most of all. It has no background, so
 //!   the paper's rounded bottom corners stay as they are.
-//! - The size is what the selection's totals already know (`selection_totals.rs`): files, and
-//!   folders once their size has been computed; nothing is computed for it. Where the list
-//!   doesn't work out folder sizes, it says how many selected folders that leaves out, with
-//!   "Calculate size" after it, which works out just those (#991, `asked_sizes.rs`).
+//! - With no selection, the size sums loaded files and folders whose sizes are already known;
+//!   nothing is scanned for it. With a selection, the size is what its totals already know
+//!   (`selection_totals.rs`). Where the list doesn't work out selected folder sizes, it says how
+//!   many selected folders that leaves out, with "Calculate size" after it, which works out just
+//!   those (#991, `asked_sizes.rs`).
 //! - With one item selected the row adds when it was modified and created, from the same totals.
 //! - A click on the item count shows the folder's own size after it (`status_total.rs`, #775),
 //!   another click hides it again.
@@ -36,8 +38,17 @@ impl Explorer {
         if self.failed.is_some() || blank_disc {
             return None;
         }
-        // The folder's size follows the count once it was asked for (`status_total.rs`).
+        // An explicitly requested total for the current folder follows this summary.
         let mut parts = self.info_parts(cx);
+        if self.selection.is_empty()
+            && !self.search.mode
+            && !self.search.global
+            && let Some(size) = self.folder_size_total()
+            && let Some(count) = parts.first_mut()
+        {
+            count.push_str(" · ");
+            count.push_str(&format_size(size));
+        }
         parts.extend(self.status_total_parts());
         let info = parts.join(" · ");
         let selection = self.chip_selection_text();

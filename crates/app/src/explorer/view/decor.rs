@@ -35,7 +35,7 @@ use super::cells::{
 };
 use super::name_text::NameText;
 use crate::assets::Icon;
-use crate::media::{ItemPicture, MediaKey};
+use crate::media::{ItemPicture, MediaKey, VideoMetadata};
 use crate::shell::KnownFolder;
 use crate::theme;
 
@@ -133,6 +133,7 @@ pub(in crate::explorer) struct Decoration {
     found: Vec<Range<usize>>,
     icon: ItemIcon,
     video_frames: Option<Arc<[Arc<RenderImage>]>>,
+    video_metadata: Option<VideoMetadata>,
     /// A symlink or junction, which gets Explorer's shortcut arrow.
     link: bool,
     /// A `.lnk`, whose icon has the arrow already, but not its target's thumbnail when it shows that
@@ -302,6 +303,7 @@ impl Explorer {
         let video_frames = image
             .as_ref()
             .and_then(|picture| picture.video_frames.clone());
+        let video_metadata = image.as_ref().and_then(|picture| picture.video_metadata);
         let icon = match (image, marks.known.get(k).copied().flatten()) {
             _ if marks.shares => ItemIcon::Share,
             // A plain folder only gets an image for its pictures: a custom icon makes it another
@@ -332,6 +334,7 @@ impl Explorer {
             found,
             icon,
             video_frames,
+            video_metadata,
             link: entry.is_link(),
             shortcut: entry.extension() == "lnk",
             app: marks.apps.get(k).cloned().flatten(),
@@ -362,7 +365,7 @@ pub(super) fn video_scrub_overlay(
             .top_0()
             .left_0()
             .w(thumb_width)
-            .h(thumb_height * 0.5)
+            .h(thumb_height * 0.25)
             .on_mouse_move(
                 cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
                     let rel_x = f32::from(event.position.x - left);
@@ -379,30 +382,22 @@ pub(super) fn video_frame_indicator(count: usize, active: usize) -> Option<Div> 
     (count > 1).then(|| {
         div()
             .absolute()
-            .left_0()
-            .right_0()
-            .bottom(theme::s_6())
+            .top(theme::s_6())
+            .left(theme::s_6())
+            .right(theme::s_6())
             .flex()
-            .justify_center()
-            .child(
+            .gap(theme::s_4())
+            .children((0..count).map(|index| {
                 div()
-                    .flex()
-                    .gap(theme::s_2())
-                    .px(theme::s_4())
-                    .py(theme::s_2())
+                    .flex_1()
+                    .h(gpui::px(3.))
                     .rounded(theme::R_FULL)
-                    .bg(theme::overlay())
-                    .children((0..count).map(|index| {
-                        div()
-                            .size(theme::s_2())
-                            .rounded(theme::R_FULL)
-                            .bg(if index == active {
-                                theme::text()
-                            } else {
-                                theme::text_subtle()
-                            })
-                    })),
-            )
+                    .bg(if index == active {
+                        theme::video_ink()
+                    } else {
+                        theme::video_ink_muted()
+                    })
+            }))
     })
 }
 
@@ -546,8 +541,40 @@ impl Decoration {
         self.video_frames.as_ref().map_or(0, |frames| frames.len())
     }
 
+    pub(super) fn video_resolution(&self) -> Option<&'static str> {
+        let (width, height) = self.video_metadata?.0?;
+        Self::video_resolution_label(width, height)
+    }
+
+    pub(super) fn video_duration(&self) -> Option<String> {
+        let duration = self.video_metadata?.1?;
+        Some(Self::format_video_duration(duration))
+    }
+
     pub(super) fn video_frame(&self, index: usize) -> Option<&Arc<RenderImage>> {
         self.video_frames.as_ref()?.get(index)
+    }
+
+    fn video_resolution_label(width: u32, height: u32) -> Option<&'static str> {
+        (width > 0 && height > 0).then(|| match width.min(height) {
+            2160.. => "4K",
+            1080.. => "1080p",
+            720.. => "720p",
+            540.. => "540p",
+            _ => "LQ",
+        })
+    }
+
+    fn format_video_duration(duration: f64) -> String {
+        let seconds = duration.round() as u64;
+        let hours = seconds / 3600;
+        let minutes = (seconds % 3600) / 60;
+        let seconds = seconds % 60;
+        if hours > 0 {
+            format!("{hours}:{minutes:02}:{seconds:02}")
+        } else {
+            format!("{minutes:02}:{seconds:02}")
+        }
     }
 
     /// The item's icon, `icon` wide, or its thumbnail, `image` wide, on a display scaled by
@@ -676,6 +703,32 @@ impl Decoration {
                 .bg(theme::overlay())
                 .shadow(theme::elev_tooltip()),
         )
+    }
+}
+
+#[cfg(test)]
+mod video_metadata_tests {
+    use super::Decoration;
+
+    #[test]
+    fn resolution_uses_the_shorter_side() {
+        assert_eq!(Decoration::video_resolution_label(3840, 2160), Some("4K"));
+        assert_eq!(
+            Decoration::video_resolution_label(1920, 1080),
+            Some("1080p")
+        );
+        assert_eq!(Decoration::video_resolution_label(1280, 720), Some("720p"));
+        assert_eq!(Decoration::video_resolution_label(960, 540), Some("540p"));
+        assert_eq!(Decoration::video_resolution_label(720, 1280), Some("720p"));
+        assert_eq!(Decoration::video_resolution_label(480, 854), Some("LQ"));
+        assert_eq!(Decoration::video_resolution_label(0, 0), None);
+    }
+
+    #[test]
+    fn duration_uses_minute_and_hour_formats() {
+        assert_eq!(Decoration::format_video_duration(61.0), "01:01");
+        assert_eq!(Decoration::format_video_duration(3599.0), "59:59");
+        assert_eq!(Decoration::format_video_duration(3600.0), "1:00:00");
     }
 }
 

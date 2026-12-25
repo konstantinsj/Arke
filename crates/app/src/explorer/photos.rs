@@ -93,16 +93,24 @@ pub(crate) struct PhotoWall {
     pub(super) folder_cover_pan: Cell<Option<usize>>,
     /// The cover and start time of the current wide-cover hover.
     folder_cover_hover: Cell<Option<(usize, Instant)>>,
+    /// Counts resolved folder covers, so the wall is laid out again when one arrives.
+    folder_cover_revision: Cell<u64>,
     /// Bounds gliding to their new positions after a custom size change.
     pub(super) reflow: RefCell<PhotoReflow>,
-    /// Shallow image-only covers for folders in Photos, keyed by their path and modification time.
+    /// DVD covers for folders containing videos in Photos, keyed by path and modification time.
     pub(super) folder_covers: RefCell<FolderCovers>,
 }
 
 #[derive(Default)]
 pub(super) struct FolderCovers {
-    images: HashMap<(std::path::PathBuf, Option<SystemTime>), Option<Arc<RenderImage>>>,
+    images: HashMap<(std::path::PathBuf, Option<SystemTime>), Option<FolderCover>>,
     pending: HashSet<(std::path::PathBuf, Option<SystemTime>)>,
+}
+
+#[derive(Clone)]
+pub(super) struct FolderCover {
+    pub(super) front: Arc<RenderImage>,
+    pub(super) back: Option<Arc<RenderImage>>,
 }
 
 impl Explorer {
@@ -112,7 +120,7 @@ impl Explorer {
         path: std::path::PathBuf,
         modified: Option<SystemTime>,
         cx: &mut Context<Self>,
-    ) -> Option<Arc<RenderImage>> {
+    ) -> Option<FolderCover> {
         let key = (path.clone(), modified);
         {
             let mut covers = self.photos.folder_covers.borrow_mut();
@@ -127,12 +135,18 @@ impl Explorer {
         let fs = Arc::clone(&self.services.fs);
         let decoded = cx.background_spawn(async move { resolve_folder_cover(&*fs, &path) });
         cx.spawn(async move |this, cx| {
-            let image = decoded.await.and_then(folder_cover_to_render_image);
+            let image = decoded.await.and_then(folder_cover_to_render_images);
             let _ = this.update(cx, |this, cx| {
                 let mut covers = this.photos.folder_covers.borrow_mut();
                 covers.pending.remove(&key);
+                let resolved = image.is_some();
                 covers.images.insert(key, image);
                 drop(covers);
+                if resolved {
+                    this.photos
+                        .folder_cover_revision
+                        .set(this.photos.folder_cover_revision.get() + 1);
+                }
                 cx.notify();
             });
         })
@@ -144,23 +158,58 @@ impl Explorer {
 fn resolve_folder_cover(
     fs: &dyn arke_core::Fs,
     folder: &std::path::Path,
-) -> Option<image::RgbaImage> {
+) -> Option<(image::RgbaImage, Option<image::RgbaImage>)> {
     let entries = fs.read_dir(folder).ok()?.filter_map(Result::ok);
-    let cover = select_folder_cover(entries)?;
-    let bytes = fs.read(&folder.join(&*cover.name), 64 * 1024 * 1024).ok()?;
-    let image = arke_core::thumbs::load_any_image(&bytes).ok()?;
-    Some(image.thumbnail(256, 384).into_rgba8())
+    let (front, back) = select_folder_covers(entries)?;
+    let bytes = fs.read(&folder.join(&*front.name), 64 * 1024 * 1024).ok()?;
+    let front = arke_core::thumbs::load_any_image(&bytes)
+        .ok()?
+        .thumbnail(1024, 512)
+        .into_rgba8();
+    let back = back.and_then(|back| {
+        fs.read(&folder.join(&*back.name), 64 * 1024 * 1024)
+            .ok()
+            .and_then(|bytes| arke_core::thumbs::load_any_image(&bytes).ok())
+            .map(|image| image.thumbnail(1024, 512).into_rgba8())
+    });
+    Some((front, back))
 }
 
-fn folder_cover_to_render_image(rgba: image::RgbaImage) -> Option<Arc<RenderImage>> {
-    crate::media::to_render_image(arke_core::thumbs::Thumbnail {
-        width: rgba.width(),
-        height: rgba.height(),
-        rgba: rgba.into_raw(),
+fn folder_cover_to_render_images(
+    (front, back): (image::RgbaImage, Option<image::RgbaImage>),
+) -> Option<FolderCover> {
+    let render_image = |rgba: image::RgbaImage| {
+        crate::media::to_render_image(arke_core::thumbs::Thumbnail {
+            width: rgba.width(),
+            height: rgba.height(),
+            rgba: rgba.into_raw(),
+        })
+    };
+    Some(FolderCover {
+        front: render_image(front)?,
+        back: back.and_then(render_image),
     })
 }
 
 fn select_folder_cover(entries: impl IntoIterator<Item = Entry>) -> Option<Entry> {
+    select_folder_covers(entries).map(|(front, _)| front)
+}
+
+fn select_folder_covers(
+    entries: impl IntoIterator<Item = Entry>,
+) -> Option<(Entry, Option<Entry>)> {
+    let entries: Vec<Entry> = entries.into_iter().collect();
+    let has_video = entries.iter().any(|entry| {
+        entry.kind == arke_core::EntryKind::File
+            && matches!(
+                arke_core::filetype::file_kind(entry),
+                arke_core::filetype::FileKind::Video
+            )
+    });
+    if !has_video {
+        return None;
+    }
+
     let mut images: Vec<Entry> = entries
         .into_iter()
         .filter(|entry| matches!(entry.kind, arke_core::EntryKind::File))
@@ -177,7 +226,25 @@ fn select_folder_cover(entries: impl IntoIterator<Item = Entry>) -> Option<Entry
             .cmp(&b.name.to_lowercase())
             .then_with(|| a.name.cmp(&b.name))
     });
-    images
+    let back = images
+        .iter()
+        .find(|entry| {
+            entry
+                .name
+                .rsplit_once('.')
+                .is_some_and(|(stem, _)| stem.eq_ignore_ascii_case("back"))
+        })
+        .cloned();
+    let front_images = images
+        .iter()
+        .filter(|entry| {
+            !entry
+                .name
+                .rsplit_once('.')
+                .is_some_and(|(stem, _)| stem.eq_ignore_ascii_case("back"))
+        })
+        .collect::<Vec<_>>();
+    let prioritized_front = images
         .iter()
         .filter_map(|entry| {
             let stem = entry.name.rsplit_once('.').map(|(stem, _)| stem)?;
@@ -191,8 +258,15 @@ fn select_folder_cover(entries: impl IntoIterator<Item = Entry>) -> Option<Entry
             Some((rank, entry))
         })
         .min_by_key(|(rank, entry)| (*rank, entry.name.to_lowercase()))
-        .map(|(_, entry)| entry.clone())
-        .or_else(|| images.into_iter().next())
+        .map(|(_, entry)| entry.clone());
+    let front = prioritized_front.or_else(|| {
+        front_images
+            .first()
+            .copied()
+            .or_else(|| images.first())
+            .cloned()
+    })?;
+    Some((front, back))
 }
 
 fn is_cover_extension(extension: &str) -> bool {
@@ -295,9 +369,8 @@ fn wall_end(list: &[Entry], places: &[Place]) -> usize {
         .map_or(0, |k| k + 1)
 }
 
-/// What [`Laid`] was laid out with: the width, column and gap (as bits), and the headers'
-/// revision.
-type LayoutKey = (u32, u32, u32, u64, u64, u64);
+/// What [`Laid`] was laid out with: frame dimensions, content revisions and custom sizes.
+type LayoutKey = (u32, u32, u32, u64, u64, u64, u64);
 
 #[derive(Default)]
 struct CustomSizes {
@@ -466,6 +539,7 @@ impl Explorer {
             self.photos.headers.revision + self.photos.thumb_revision.get(),
             self.photos.custom_sizes.revision,
             self.photos.custom_sizes.reflow_revision,
+            self.photos.folder_cover_revision.get(),
         );
         if let Some(laid) = self
             .photos
@@ -912,8 +986,24 @@ impl Explorer {
     }
 
     /// The shape `entry`'s tile has, and whether it is its picture's own: a read header gives a
-    /// picture's; one not read yet holds 4:3, a video 16:9, anything else a square.
+    /// picture's; one not read yet holds 4:3, a video 16:9, and a folder cover tile leaves room
+    /// for the inset 5:7 cover and its name; anything else is a square.
     fn photo_shape(&self, entry: &Entry) -> (f32, bool) {
+        if entry.is_dir_like()
+            && self
+                .current_path()
+                .map(|dir| (dir.join(entry.name.as_ref()), entry.modified))
+                .is_some_and(|key| {
+                    self.photos
+                        .folder_covers
+                        .borrow()
+                        .images
+                        .get(&key)
+                        .is_some_and(Option::is_some)
+                })
+        {
+            return (5.0 / 7.75, false);
+        }
         if let Some(aspect) = self.photo_meta(entry).and_then(|m| m.aspect()) {
             let shape = layout::tile_aspect(Some(aspect), UNKNOWN_PICTURE);
             return (shape, (shape - aspect).abs() < 1e-3);
@@ -1383,6 +1473,10 @@ impl Explorer {
         if hovered {
             let started = Instant::now();
             self.photos.folder_cover_hover.set(Some((ix, started)));
+            if self.photos.folder_cover_pan.get() == Some(ix) {
+                self.photos.folder_cover_pan.set(None);
+                cx.notify();
+            }
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let _ = this.update(cx, |this, cx| {
@@ -1393,15 +1487,22 @@ impl Explorer {
                 });
             })
             .detach();
-        } else if self
-            .photos
-            .folder_cover_hover
-            .get()
-            .is_some_and(|(hovered_ix, _)| hovered_ix == ix)
-        {
-            self.photos.folder_cover_hover.set(None);
-            self.photos.folder_cover_pan.set(None);
-            cx.notify();
+        } else {
+            let reset_hover = self
+                .photos
+                .folder_cover_hover
+                .get()
+                .is_some_and(|(hovered_ix, _)| hovered_ix == ix);
+            if reset_hover {
+                self.photos.folder_cover_hover.set(None);
+            }
+            let reset_pan = self.photos.folder_cover_pan.get() == Some(ix);
+            if reset_pan {
+                self.photos.folder_cover_pan.set(None);
+            }
+            if reset_hover || reset_pan {
+                cx.notify();
+            }
         }
     }
 
@@ -1470,7 +1571,7 @@ impl Explorer {
 mod folder_cover_tests {
     use arke_core::{Entry, EntryKind};
 
-    use super::{folder_cover_to_render_image, select_folder_cover};
+    use super::{folder_cover_to_render_images, select_folder_cover, select_folder_covers};
 
     fn file(name: &str) -> Entry {
         Entry::new(name, EntryKind::File, 0, None, 0)
@@ -1501,9 +1602,46 @@ mod folder_cover_tests {
     }
 
     #[test]
+    fn separate_back_image_is_selected_and_not_used_as_front_when_possible() {
+        let (front, back) = select_folder_covers([
+            file("BACK.JPEG"),
+            file("zebra.webp"),
+            file("alpha.JPG"),
+            file("movie.mp4"),
+        ])
+        .expect("video folder covers");
+        assert_eq!(front.name.as_ref(), "alpha.JPG");
+        assert_eq!(
+            back.map(|entry| entry.name.to_string()),
+            Some("BACK.JPEG".to_owned())
+        );
+    }
+
+    #[test]
+    fn named_front_cover_keeps_priority_over_other_images() {
+        let (front, back) = select_folder_covers([
+            file("back.jpg"),
+            file("poster.webp"),
+            file("cover.jpg"),
+            file("movie.mp4"),
+        ])
+        .expect("video folder covers");
+        assert_eq!(front.name.as_ref(), "cover.jpg");
+        assert_eq!(
+            back.map(|entry| entry.name.to_string()),
+            Some("back.jpg".to_owned())
+        );
+    }
+
+    #[test]
+    fn image_only_folders_do_not_get_dvd_covers() {
+        assert!(select_folder_cover([file("cover.jpg"), file("photo.png")]).is_none());
+    }
+
+    #[test]
     fn cover_pixels_are_converted_from_rgba_to_bgra() {
         let rgba = image::RgbaImage::from_raw(1, 1, vec![255, 0, 0, 255]).unwrap();
-        let image = folder_cover_to_render_image(rgba).expect("a renderable cover");
-        assert_eq!(image.as_bytes(0).unwrap(), [0, 0, 255, 255]);
+        let cover = folder_cover_to_render_images((rgba, None)).expect("a renderable cover");
+        assert_eq!(cover.front.as_bytes(0).unwrap(), [0, 0, 255, 255]);
     }
 }

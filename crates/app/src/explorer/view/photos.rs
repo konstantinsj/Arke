@@ -30,8 +30,8 @@ use rust_i18n::t;
 
 use super::super::drop_policy::Role;
 use super::super::layout;
-use super::super::photos::Laid;
 use super::super::photos::dates::{Period, Timeline, short_month};
+use super::super::photos::{FolderCover, Laid};
 use super::super::{DropPlace, Explorer, Look};
 use super::cells::{RenamePlace, copy_flash, name_cell};
 use super::decor::Decoration;
@@ -219,7 +219,7 @@ impl Explorer {
         entries: &[Entry],
         shown: &[usize],
         cx: &mut Context<Self>,
-    ) -> HashMap<usize, Option<Arc<RenderImage>>> {
+    ) -> HashMap<usize, Option<FolderCover>> {
         let Some(dir) = self.current_path().map(Path::to_path_buf) else {
             return HashMap::new();
         };
@@ -413,7 +413,7 @@ impl Explorer {
         entry: &Entry,
         decor: &Decoration,
         state: TileState,
-        (icon, rename, folder_cover): (Pixels, Option<Rename>, Option<Arc<RenderImage>>),
+        (icon, rename, folder_cover): (Pixels, Option<Rename>, Option<FolderCover>),
         scrub: super::decor::VideoScrub,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
@@ -427,43 +427,70 @@ impl Explorer {
             .filter(|image| is_picture(image, icon, scale));
         let pictured =
             picture.is_some() || awaits_picture(file_kind(entry) == FileKind::Image, state.unread);
-        let body = if let Some(cover) = folder_cover {
-            let on_hover = cx.listener(move |this, hovered: &bool, _, cx| {
-                this.dvd_cover_hovered(ix, *hovered, cx);
-            });
-            dvd_cover_body(
-                cover,
-                state.size,
-                &group,
-                ix,
-                state.pan_folder_cover,
-                on_hover,
+        let has_back_view = folder_cover.as_ref().is_some_and(|cover| {
+            cover.back.is_some() || {
+                let size = cover.front.size(0);
+                size.width.0 > size.height.0
+            }
+        });
+        let (body, caption, selection) = if let Some(cover) = folder_cover {
+            let caption = match rename {
+                Some(rename) => name_cell(
+                    entry,
+                    Some(rename),
+                    SharedString::default(),
+                    RenamePlace::Caption,
+                    None,
+                    theme::s_24(),
+                ),
+                None => dvd_cover_name(decor.name_text()),
+            };
+            (
+                dvd_cover_body(
+                    cover,
+                    state.size,
+                    ix,
+                    state.pan_folder_cover,
+                    caption,
+                    selection_layer(state, radius, &group),
+                ),
+                None,
+                None,
             )
         } else {
-            photo_tile_body(ix, entry, decor, state, (icon, scale), (picture, pictured))
+            let caption = match rename {
+                Some(rename) => Some(
+                    div()
+                        .absolute()
+                        .left(theme::s_4())
+                        .right(theme::s_4())
+                        .bottom(theme::s_4())
+                        .child(name_cell(
+                            entry,
+                            Some(rename),
+                            SharedString::default(),
+                            RenamePlace::Caption,
+                            None,
+                            theme::s_24(),
+                        ))
+                        .into_any_element(),
+                ),
+                None if pictured => Some(hover_name(decor.name_on_picture(), &group)),
+                None => Some(tile_name(decor.name_text())),
+            };
+            (
+                photo_tile_body(ix, entry, decor, state, (icon, scale), (picture, pictured)),
+                caption,
+                Some(selection_layer(state, radius, &group)),
+            )
         };
         let arrow = picture.and_then(|_| decor.arrow_on_picture(icon));
-        let caption = match rename {
-            Some(rename) => Some(
-                div()
-                    .absolute()
-                    .left(theme::s_4())
-                    .right(theme::s_4())
-                    .bottom(theme::s_4())
-                    .child(name_cell(
-                        entry,
-                        Some(rename),
-                        SharedString::default(),
-                        RenamePlace::Caption,
-                        None,
-                        theme::s_24(),
-                    ))
-                    .into_any_element(),
-            ),
-            None if pictured => Some(hover_name(decor.name_on_picture(), &group)),
-            None => Some(tile_name(decor.name_text())),
-        };
-        let play = (state.video && picture.is_some()).then(play_mark);
+        let play = state.video.then(|| {
+            decor
+                .video_resolution()
+                .map(video_resolution_badge)
+                .unwrap_or_else(play_mark)
+        });
         let corner = self.corner_marks(ix, entry, decor);
         let check = self.tile_check(ix, state.selected, cx);
         let ime_anchor =
@@ -472,6 +499,9 @@ impl Explorer {
         let frame_indicator = scrub
             .hovered
             .then(|| super::decor::video_frame_indicator(decor.video_frame_count(), video_frame))
+            .flatten();
+        let duration = (state.video && (scrub.hovered || self.photos.hovered == Some(ix)))
+            .then(|| decor.video_duration().map(video_duration_badge))
             .flatten();
         let is_photo = file_kind(entry) == FileKind::Image || state.video;
         let resizing = self
@@ -485,7 +515,12 @@ impl Explorer {
                 self.photo_resize_handle(ix, Arc::clone(&entry.name), resize_scale, cx)
                     .into_any_element()
             });
-        Self::photo_tile_events(ix, Self::item_events(ix, place, cx), cx)
+        Self::photo_tile_events(
+            ix,
+            Self::item_events(ix, place, cx),
+            has_back_view,
+            cx,
+        )
             .debug_selector(move || format!("photo-{ix}"))
             .a11y_item(ix, state.selected, self.cursor == Some(ix), || {
                 self.item_a11y_label(entry)
@@ -506,8 +541,9 @@ impl Explorer {
             ))
             .children(frame_indicator)
             .children(arrow)
-            .child(selection_layer(state, radius, &group))
+            .children(selection)
             .children(caption)
+            .children(duration)
             .children(play)
             // Last: GPUI paints in order, so they cover the picture (#746).
             .children(check)
@@ -519,10 +555,14 @@ impl Explorer {
     fn photo_tile_events(
         ix: usize,
         tile: gpui::Stateful<gpui::Div>,
+        has_back_view: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         tile.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
             this.photo_hovered(ix, *hovered, cx);
+            if has_back_view {
+                this.dvd_cover_hovered(ix, *hovered, cx);
+            }
         }))
     }
 
@@ -1019,108 +1059,109 @@ fn photo_tile_body(
     }
 }
 
-/// A folder cover in the Photos wall: a portrait image framed as a DVD keep-case, above its name.
+/// A folder cover fills its Photos tile; wide wraparound covers pan from front to back on hover.
 fn dvd_cover_body(
-    image: Arc<RenderImage>,
-    (w, h): (f32, f32),
-    group: &SharedString,
+    cover: FolderCover,
+    (w, _h): (f32, f32),
     ix: usize,
     pan: bool,
-    on_hover: impl Fn(&bool, &mut Window, &mut gpui::App) + 'static,
+    caption: AnyElement,
+    selection: AnyElement,
 ) -> AnyElement {
-    let name_room_height = f32::from(name_room());
-    let available_w = w.max(0.);
-    let available_h = (h - name_room_height).max(0.);
-    let case_h = available_h.min(available_w * (7. / 5.));
-    let case_w = case_h * (5. / 7.);
-    let image_size = image.size(0);
+    let gap_half = 9.0;
+    let cover_w = (w - gap_half * 2.0).max(0.0);
+    let cover_h = cover_w * (7.0 / 5.0);
+    let image_size = cover.front.size(0);
     let is_wide = image_size.width.0 > image_size.height.0;
     let image_width = image_size.width.0 as f32;
     let image_height = image_size.height.0 as f32;
-    let crop_width = (case_h * image_width / image_height - case_w).max(0.);
-    let spine = theme::blend(theme::text(), theme::surface(), 0.72);
-    let lip = theme::blend(theme::surface(), theme::text(), 0.16);
-
-    let mut case = div()
-        .debug_selector(|| "dvd-folder-cover".to_owned())
-        .relative()
-        .w(px(case_w))
-        .h(px(case_h))
-        .flex_none()
-        .overflow_hidden()
-        .rounded(theme::r_4())
-        .border_1()
-        .border_color(theme::line());
-    if is_wide {
-        case.interactivity().on_hover(on_hover);
-    }
-    let case = case
-        .bg(theme::surface())
-        .shadow(theme::elev_1())
-        .group_hover(group.clone(), |d| {
-            d.border_color(theme::signal_line()).shadow(theme::elev_2())
-        })
-        .child(if is_wide {
-            img(image)
-                .absolute()
-                .top_0()
-                .h_full()
-                .w(px(case_h * image_width / image_height))
-                .object_fit(ObjectFit::Fill)
-                .with_spring(
-                    format!("dvd-cover-pan-{ix}"),
-                    SpringAnimation::new(SpringConfig::new(220., 30., 1.)).to(if pan {
-                        1.
-                    } else {
-                        0.
-                    }),
-                    move |image, progress| {
-                        // Zero aligns the front (right); one exposes the back (left).
-                        image.left(px(-crop_width * (1. - progress.clamp(0., 1.))))
-                    },
-                )
-                .into_any_element()
-        } else {
-            img(image)
-                .size_full()
-                .object_fit(ObjectFit::Cover)
-                .into_any_element()
-        })
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left_0()
-                .w(px(2.))
-                .bg(spine),
-        )
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .left(px(2.))
-                .bottom_0()
-                .w(px(1.))
-                .bg(theme::blend(theme::surface(), theme::clear(), 0.5)),
-        )
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .h(px(3.))
-                .bg(lip),
-        );
-
+    let crop_width = (cover_h * image_width / image_height - cover_w).max(0.0);
     div()
+        .relative()
         .size_full()
         .flex()
-        .items_center()
-        .justify_center()
-        .pb(px(name_room_height))
-        .child(case)
+        .flex_col()
+        .gap(theme::s_6())
+        .px(px(gap_half))
+        .pt(px(gap_half))
+        .pb(theme::s_6())
+        .child(
+            div()
+                .debug_selector(|| "dvd-folder-cover".to_owned())
+                .relative()
+                .w_full()
+                .h(px(cover_h))
+                .flex_none()
+                .overflow_hidden()
+                .rounded(theme::r_photo())
+                .child(if let Some(back) = cover.back {
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(
+                            img(Arc::clone(&cover.front))
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full()
+                                .object_fit(ObjectFit::Cover),
+                        )
+                        .child(
+                            img(back)
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full()
+                                .object_fit(ObjectFit::Cover)
+                                .with_spring(
+                                    format!("dvd-cover-pan-{ix}"),
+                                    SpringAnimation::new(SpringConfig::new(220., 30., 1.))
+                                        .to(if pan { 1. } else { 0. }),
+                                    move |image, progress| image.opacity(progress.clamp(0., 1.)),
+                                ),
+                        )
+                        .into_any_element()
+                } else if is_wide {
+                    img(cover.front)
+                        .absolute()
+                        .top_0()
+                        .h_full()
+                        .w(px(cover_h * image_width / image_height))
+                        .object_fit(ObjectFit::Fill)
+                        .with_spring(
+                            format!("dvd-cover-pan-{ix}"),
+                            SpringAnimation::new(SpringConfig::new(220., 30., 1.)).to(if pan {
+                                1.
+                            } else {
+                                0.
+                            }),
+                            move |image, progress| {
+                                // Zero aligns the front (right); one exposes the back (left).
+                                image.left(px(-crop_width * (1. - progress.clamp(0., 1.))))
+                            },
+                        )
+                        .into_any_element()
+                } else {
+                    img(cover.front)
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .into_any_element()
+                })
+                .child(folder_cover_badge()),
+        )
+        .child(selection)
+        .child(div().w_full().h(name_room()).flex_none().child(caption))
+        .into_any_element()
+}
+
+fn dvd_cover_name(name: NameText) -> AnyElement {
+    div()
+        .w_full()
+        .text_center()
+        .line_clamp(2)
+        .text_ellipsis()
+        .text_size(theme::fs_12())
+        .child(name)
         .into_any_element()
 }
 
@@ -1182,6 +1223,73 @@ fn play_mark() -> AnyElement {
         .child(
             svg()
                 .path(Icon::PlayBadge.path())
+                .size(theme::s_12())
+                .text_color(theme::text()),
+        )
+        .into_any_element()
+}
+
+fn video_resolution_badge(resolution: &str) -> AnyElement {
+    let (text, border) = match resolution {
+        "4K" => (theme::video_badge_gold(), theme::video_badge_gold()),
+        "1080p" => (theme::video_ink(), theme::video_ink_muted()),
+        "720p" => (theme::video_ink_muted(), theme::video_ink_muted()),
+        _ => (theme::text_subtle_raised(), theme::video_ink_muted()),
+    };
+    div()
+        .debug_selector(|| "video-badge".to_owned())
+        .absolute()
+        .right(theme::s_6())
+        .bottom(theme::s_6())
+        .px(px(6.))
+        .py(px(3.))
+        .rounded(theme::r_4())
+        .border_1()
+        .border_color(border)
+        .bg(theme::video_scrim())
+        .text_size(theme::fs_12())
+        .font_weight(theme::FW_STRONG)
+        .text_color(text)
+        .shadow(theme::elev_tooltip())
+        .child(resolution.to_owned())
+        .into_any_element()
+}
+
+fn video_duration_badge(duration: String) -> AnyElement {
+    div()
+        .absolute()
+        .top(px(14.))
+        .right(theme::s_6())
+        .px(px(6.))
+        .py(px(3.))
+        .rounded(theme::r_4())
+        .border_1()
+        .border_color(theme::video_ink_muted())
+        .bg(theme::video_scrim())
+        .text_size(theme::fs_12())
+        .text_color(theme::video_ink())
+        .shadow(theme::elev_tooltip())
+        .child(duration)
+        .into_any_element()
+}
+
+/// The folder mark on a cover tile, styled like the video mark.
+fn folder_cover_badge() -> AnyElement {
+    div()
+        .debug_selector(|| "folder-cover-badge".to_owned())
+        .absolute()
+        .right(theme::s_6())
+        .bottom(theme::s_6())
+        .size(theme::s_24())
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(theme::R_FULL)
+        .bg(theme::overlay())
+        .shadow(theme::elev_tooltip())
+        .child(
+            svg()
+                .path(Icon::Folder.path())
                 .size(theme::s_12())
                 .text_color(theme::text()),
         )
