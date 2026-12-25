@@ -254,7 +254,7 @@ fn decode_video_frame_record(bytes: &[u8]) -> Option<(Vec<Thumbnail>, VideoMetad
         let (encoded, rest) = bytes.split_first_chunk::<8>()?;
         bytes = rest;
         let duration = f64::from_bits(u64::from_le_bytes(*encoded));
-        (duration.is_finite() && duration > 0.0).then_some(duration)?
+        (duration.is_finite() && duration > 0.0).then_some(duration)
     } else {
         None
     };
